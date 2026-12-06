@@ -11,12 +11,17 @@ const isRemoteDb = Boolean(
   !process.env.DATABASE_URL.includes('127.0.0.1')
 );
 
+const useSsl = process.env.DATABASE_SSL === 'true' || (process.env.DATABASE_SSL !== 'false' && isRemoteDb);
+
 export const pool = process.env.DATABASE_URL
   ? new Pool({
       connectionString: process.env.DATABASE_URL,
       max: 10,
-      ssl: (process.env.DATABASE_SSL === 'true' || isRemoteDb)
-        ? { rejectUnauthorized: false }
+      ssl: useSsl
+        ? {
+            rejectUnauthorized: process.env.DATABASE_SSL_REJECT_UNAUTHORIZED !== 'false',
+            ca: process.env.DATABASE_CA_CERT || undefined,
+          }
         : undefined,
     })
   : null;

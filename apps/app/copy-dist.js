@@ -3,17 +3,8 @@ const path = require('path');
 
 const src = path.resolve(__dirname, 'dist');
 if (fs.existsSync(src)) {
-  const targets = [
-    path.resolve(__dirname, '../../dist'),
-    path.resolve(__dirname, 'apps/app/dist'),
-  ];
-  for (const target of targets) {
-    try {
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.cpSync(src, target, { recursive: true });
-      console.log('Synced dist to:', target);
-    } catch (e) {
-      // Ignore
-    }
-  }
+  const rootDist = path.resolve(__dirname, '../../dist');
+  fs.rmSync(rootDist, { recursive: true, force: true });
+  fs.cpSync(src, rootDist, { recursive: true });
+  console.log('Synced dist to:', rootDist);
 }
