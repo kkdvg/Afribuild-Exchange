@@ -6,14 +6,15 @@ import type { AddressInfo } from 'node:net';
 process.env.NODE_ENV = 'test';
 process.env.TELEGRAM_BOT_TOKEN = '123456:test-telegram-bot-token';
 
-import { app, __testing } from '../src/server';
-
 let server: import('node:http').Server;
 let baseUrl = '';
+let testingRef: typeof import('../src/server')['__testing'];
 
 test.before(async () => {
+  const mod = await import('../src/server');
+  testingRef = mod.__testing;
   await new Promise<void>(resolve => {
-    server = app.listen(0, () => {
+    server = mod.app.listen(0, () => {
       const addr = server.address() as AddressInfo;
       baseUrl = `http://127.0.0.1:${addr.port}`;
       resolve();
@@ -23,6 +24,7 @@ test.before(async () => {
 
 test.after(async () => {
   await new Promise<void>((resolve, reject) => {
+    server.closeAllConnections?.();
     server.close(err => (err ? reject(err) : resolve()));
   });
 });
@@ -48,6 +50,21 @@ test('removes demo-admin-bypass-token and hardcoded admin@afribuild.exchange bac
   assert.equal(hardcodedOtp.status, 400);
 });
 
+test('GET /v1/assets returns market catalog and swap is rejected', async () => {
+  const assetsRes = await fetch(`${baseUrl}/v1/assets`);
+  assert.equal(assetsRes.status, 200);
+  const assetsBody = (await assetsRes.json()) as { items: { symbol: string; priceXof: number }[]; priceSource: string };
+  assert.equal(assetsBody.items.length, 8);
+  assert.ok(assetsBody.priceSource);
+
+  const swapQuoteRes = await fetch(`${baseUrl}/v1/quotes`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ kind: 'swap', cryptoAmount: '10', asset: 'USDT', targetAsset: 'SOL' }),
+  });
+  assert.equal(swapQuoteRes.status, 400);
+});
+
 test('POST /v1/orders requires authentication', async () => {
   const res = await fetch(`${baseUrl}/v1/orders`, {
     method: 'POST',
@@ -66,7 +83,6 @@ test('POST /v1/orders requires authentication', async () => {
 });
 
 test('register requires >=8 char password, OTP verification, login, refresh, idempotent orders, and logout-all', async () => {
-  // 1. Reject weak password
   const weak = await fetch(`${baseUrl}/v1/auth/register`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -80,7 +96,6 @@ test('register requires >=8 char password, OTP verification, login, refresh, ide
   });
   assert.equal(weak.status, 400);
 
-  // 2. Register creates PENDING_VERIFICATION account + dispatches OTP (no token yet)
   const reg = await fetch(`${baseUrl}/v1/auth/register`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -98,7 +113,6 @@ test('register requires >=8 char password, OTP verification, login, refresh, ide
   assert.equal(regBody.accessToken, undefined);
   assert.match(regBody.devCode, /^\d{6}$/);
 
-  // 3. Cannot login before verifying OTP
   const preVerifyLogin = await fetch(`${baseUrl}/v1/auth/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -106,7 +120,6 @@ test('register requires >=8 char password, OTP verification, login, refresh, ide
   });
   assert.equal(preVerifyLogin.status, 403);
 
-  // 4. Verify OTP activates account and returns 15-min accessToken + refreshToken
   const ver = await fetch(`${baseUrl}/v1/auth/verify-otp`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -118,7 +131,6 @@ test('register requires >=8 char password, OTP verification, login, refresh, ide
   assert.ok(verBody.accessToken);
   assert.ok(verBody.refreshToken);
 
-  // 5. Refresh rotates tokens
   const ref = await fetch(`${baseUrl}/v1/auth/refresh`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -129,13 +141,11 @@ test('register requires >=8 char password, OTP verification, login, refresh, ide
   assert.ok(refBody.accessToken && refBody.refreshToken);
   assert.notEqual(refBody.refreshToken, verBody.refreshToken);
 
-  // 6. Regular client cannot access /v1/admin/orders
   const adminDeny = await fetch(`${baseUrl}/v1/admin/orders`, {
     headers: { Authorization: `Bearer ${refBody.accessToken}` },
   });
   assert.equal(adminDeny.status, 403);
 
-  // 7. Create idempotent buy order (authenticated)
   const orderPayload = {
     kind: 'buy',
     amount: 25000,
@@ -158,7 +168,6 @@ test('register requires >=8 char password, OTP verification, login, refresh, ide
   assert.equal(ord1Body.status, 'AWAITING_PAYMENT');
   assert.equal(ord1Body.deposit_address, null);
 
-  // Replay with same idempotency key -> 200 same order
   const ordReplay = await fetch(`${baseUrl}/v1/orders`, {
     method: 'POST',
     headers: {
@@ -170,7 +179,6 @@ test('register requires >=8 char password, OTP verification, login, refresh, ide
   });
   assert.equal(ordReplay.status, 200);
 
-  // Conflict with different amount on same idempotency key -> 409
   const ordConflict = await fetch(`${baseUrl}/v1/orders`, {
     method: 'POST',
     headers: {
@@ -182,7 +190,6 @@ test('register requires >=8 char password, OTP verification, login, refresh, ide
   });
   assert.equal(ordConflict.status, 409);
 
-  // 8. Logout all revokes session immediately
   const logoutAll = await fetch(`${baseUrl}/v1/auth/logout-all`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${refBody.accessToken}` },
@@ -218,7 +225,6 @@ test('POST /v1/telegram/auth validates official WebAppData HMAC key order', asyn
   assert.ok(body.accessToken);
   assert.equal(body.user.telegram, true);
 
-  // Tampered hash must fail
   const badInitData = new URLSearchParams([...pairs, ['hash', '0'.repeat(64)]]).toString();
   const badRes = await fetch(`${baseUrl}/v1/telegram/auth`, {
     method: 'POST',
@@ -229,8 +235,6 @@ test('POST /v1/telegram/auth validates official WebAppData HMAC key order', asyn
 });
 
 test('POST /v1/auth/login enforces TOTP MFA when enabled', async () => {
-  const userId = 'mfa-user-test';
-  // Inject active user with MFA enabled into memory store (no secret/bypass hardcoded in prod code)
   const reg = await fetch(`${baseUrl}/v1/auth/register`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -248,7 +252,7 @@ test('POST /v1/auth/login enforces TOTP MFA when enabled', async () => {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ destination: '+22891223344', code: regBody.devCode }),
   });
-  const user = __testing.memoryUsers.get('+22891223344')!;
+  const user = testingRef.memoryUsers.get('+22891223344')!;
   user.mfaEnabled = true;
   user.mfaSecretCiphertext = 'invalid-or-required';
 
@@ -260,5 +264,4 @@ test('POST /v1/auth/login enforces TOTP MFA when enabled', async () => {
   assert.equal(noMfa.status, 401);
   const noMfaBody = (await noMfa.json()) as { mfaRequired: boolean };
   assert.equal(noMfaBody.mfaRequired, true);
-  assert.ok(userId);
 });

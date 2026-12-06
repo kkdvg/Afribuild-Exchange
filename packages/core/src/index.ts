@@ -1,27 +1,31 @@
-export type OrderKind = 'buy' | 'sell' | 'swap';
+export type OrderKind = 'buy' | 'sell';
 
 export type Asset = {
   symbol: string;
   name: string;
   glyph: string;
   priceXof: number;
+  change24h?: number;
   decimals: number;
   displayDecimals: number;
   network: string;
   badgeColor: string;
   iconName: string;
+  coingeckoId: string;
   requiresMemo?: boolean;
 };
 
+export const EUR_TO_XOF_RATE = 655.957;
+
 export const ASSETS: Asset[] = [
-  { symbol: 'USDT', name: 'Tether TRC-20', glyph: '₮', priceXof: 625, decimals: 6, displayDecimals: 2, network: 'TRON', badgeColor: '#26A17B', iconName: 'cash-outline' },
-  { symbol: 'USDC', name: 'USD Coin', glyph: '$', priceXof: 625, decimals: 6, displayDecimals: 2, network: 'Solana', badgeColor: '#2775CA', iconName: 'logo-usd' },
-  { symbol: 'SOL', name: 'Solana', glyph: '◎', priceXof: 128_500, decimals: 9, displayDecimals: 4, network: 'Solana', badgeColor: '#9945FF', iconName: 'sunny-outline' },
-  { symbol: 'TON', name: 'Toncoin', glyph: '◈', priceXof: 3_650, decimals: 9, displayDecimals: 4, network: 'TON', badgeColor: '#0088CC', iconName: 'diamond-outline', requiresMemo: true },
-  { symbol: 'BNB', name: 'BNB Smart Chain', glyph: '❖', priceXof: 410_000, decimals: 18, displayDecimals: 4, network: 'BSC', badgeColor: '#F3BA2F', iconName: 'cube-outline' },
-  { symbol: 'TRX', name: 'TRON', glyph: '♦', priceXof: 135, decimals: 6, displayDecimals: 2, network: 'TRON', badgeColor: '#FF0013', iconName: 'triangle-outline' },
-  { symbol: 'XRP', name: 'Ripple', glyph: '✕', priceXof: 920, decimals: 6, displayDecimals: 2, network: 'Ripple', badgeColor: '#23292F', iconName: 'git-compare-outline', requiresMemo: true },
-  { symbol: 'DOGE', name: 'Dogecoin', glyph: 'Ð', priceXof: 160, decimals: 8, displayDecimals: 2, network: 'Dogecoin', badgeColor: '#C2A633', iconName: 'paw-outline' },
+  { symbol: 'USDT', name: 'Tether TRC-20', glyph: '₮', priceXof: 625, decimals: 6, displayDecimals: 2, network: 'TRON', badgeColor: '#26A17B', iconName: 'cash-outline', coingeckoId: 'tether' },
+  { symbol: 'USDC', name: 'USD Coin', glyph: '$', priceXof: 625, decimals: 6, displayDecimals: 2, network: 'Solana', badgeColor: '#2775CA', iconName: 'logo-usd', coingeckoId: 'usd-coin' },
+  { symbol: 'SOL', name: 'Solana', glyph: '◎', priceXof: 128_500, decimals: 9, displayDecimals: 4, network: 'Solana', badgeColor: '#9945FF', iconName: 'sunny-outline', coingeckoId: 'solana' },
+  { symbol: 'TON', name: 'Toncoin', glyph: '◈', priceXof: 3_650, decimals: 9, displayDecimals: 4, network: 'TON', badgeColor: '#0088CC', iconName: 'diamond-outline', coingeckoId: 'the-open-network', requiresMemo: true },
+  { symbol: 'BNB', name: 'BNB Smart Chain', glyph: '❖', priceXof: 410_000, decimals: 18, displayDecimals: 4, network: 'BSC', badgeColor: '#F3BA2F', iconName: 'cube-outline', coingeckoId: 'binancecoin' },
+  { symbol: 'TRX', name: 'TRON', glyph: '♦', priceXof: 135, decimals: 6, displayDecimals: 2, network: 'TRON', badgeColor: '#FF0013', iconName: 'triangle-outline', coingeckoId: 'tron' },
+  { symbol: 'XRP', name: 'Ripple', glyph: '✕', priceXof: 920, decimals: 6, displayDecimals: 2, network: 'Ripple', badgeColor: '#23292F', iconName: 'git-compare-outline', coingeckoId: 'ripple', requiresMemo: true },
+  { symbol: 'DOGE', name: 'Dogecoin', glyph: 'Ð', priceXof: 160, decimals: 8, displayDecimals: 2, network: 'Dogecoin', badgeColor: '#C2A633', iconName: 'paw-outline', coingeckoId: 'dogecoin' },
 ];
 
 export type PaymentMethodId = 'TMONEY' | 'FLOOZ' | 'MOMO' | 'WAVE' | 'CARD';
@@ -49,7 +53,6 @@ export type Quote = {
   amountFiat: number;
   netFiatAmount: number;
   asset: string;
-  targetAsset?: string;
   inputAmount?: string;
   estimatedFiat?: number;
   indicativeRate: number;
@@ -58,7 +61,6 @@ export type Quote = {
   feeFiat: number;
   estimatedAsset: number;
   estimatedAssetUnits: string;
-  slippageTolerancePercent?: number;
   expiresAt: string;
   mode: 'demo' | 'live';
 };
@@ -88,16 +90,24 @@ export function formatCrypto(value: number, maxDecimals = 4): string {
   }).format(value);
 }
 
-export function createQuote(kind: OrderKind, amountFiat: number, asset: Asset, feePercent = 1.5, mode: 'demo' | 'live' = 'demo'): Quote {
+export function createQuote(
+  kind: OrderKind,
+  amountFiat: number,
+  asset: Asset,
+  feePercent = 1.5,
+  mode: 'demo' | 'live' = 'demo',
+  livePriceXof?: number
+): Quote {
   amountFiat = Math.trunc(Math.max(0, amountFiat));
   const safeFeePercent = Math.max(0, Math.min(10, Number(feePercent) || 1.5));
+  const unitPrice = Math.max(1, Math.round(livePriceXof || asset.priceXof));
   const spreadPercent = 1.5;
   const spreadNumerator = kind === 'sell' ? 985n : 1015n;
-  const rate = Number(BigInt(asset.priceXof) * spreadNumerator) / 1000;
+  const rate = Number(BigInt(unitPrice) * spreadNumerator) / 1000;
   const feeBps = BigInt(Math.round(safeFeePercent * 100));
   const feeFiat = Number((BigInt(amountFiat) * feeBps) / 10000n);
   const netFiat = Math.max(0, amountFiat - feeFiat);
-  const units = (BigInt(netFiat) * (10n ** BigInt(asset.decimals)) * 1000n) / (BigInt(asset.priceXof) * spreadNumerator);
+  const units = (BigInt(netFiat) * (10n ** BigInt(asset.decimals)) * 1000n) / (BigInt(unitPrice) * spreadNumerator);
   return {
     kind,
     amountFiat,
@@ -114,13 +124,19 @@ export function createQuote(kind: OrderKind, amountFiat: number, asset: Asset, f
   };
 }
 
-export function createSellQuote(cryptoAmount: string, asset: Asset, feePercent = 1.5, mode: 'demo' | 'live' = 'demo'): Quote | null {
+export function createSellQuote(
+  cryptoAmount: string,
+  asset: Asset,
+  feePercent = 1.5,
+  mode: 'demo' | 'live' = 'demo',
+  livePriceXof?: number
+): Quote | null {
   const input = parseUnits(cryptoAmount, asset.decimals);
   if (input === null || input <= 0n) return null;
   const safeFeePercent = Math.max(0, Math.min(10, Number(feePercent) || 1.5));
+  const unitPrice = Math.max(1, Math.round(livePriceXof || asset.priceXof));
   const spreadPercent = 1.5;
-  const gross = (input * BigInt(asset.priceXof)) / (10n ** BigInt(asset.decimals));
-  // Apply 1.5% market spread, then payment method payout fee
+  const gross = (input * BigInt(unitPrice)) / (10n ** BigInt(asset.decimals));
   const afterSpread = (gross * 985n) / 1000n;
   const feeBps = BigInt(Math.round(safeFeePercent * 100));
   const payoutFee = (afterSpread * feeBps) / 10000n;
@@ -133,45 +149,13 @@ export function createSellQuote(cryptoAmount: string, asset: Asset, feePercent =
     asset: asset.symbol,
     inputAmount: input.toString(),
     estimatedFiat: Number(net),
-    indicativeRate: asset.priceXof * 0.985,
+    indicativeRate: unitPrice * 0.985,
     spreadPercent,
     feePercent: safeFeePercent,
     feeFiat,
     estimatedAsset: Number(input) / (10 ** asset.decimals),
     estimatedAssetUnits: input.toString(),
     expiresAt: new Date(Date.now() + 60_000).toISOString(),
-    mode,
-  };
-}
-
-export function createSwapQuote(sourceCryptoAmount: string, sourceAsset: Asset, targetAsset: Asset, mode: 'demo' | 'live' = 'demo'): Quote | null {
-  const input = parseUnits(sourceCryptoAmount, sourceAsset.decimals);
-  if (input === null || input <= 0n) return null;
-
-  const sourceValueXof = (input * BigInt(sourceAsset.priceXof)) / (10n ** BigInt(sourceAsset.decimals));
-  const feePercent = 1.0;
-  const netValueXof = (sourceValueXof * 990n) / 1000n;
-  const feeFiat = Number(sourceValueXof - netValueXof);
-
-  const targetUnits = (netValueXof * (10n ** BigInt(targetAsset.decimals))) / BigInt(targetAsset.priceXof);
-  const rateRatio = (sourceAsset.priceXof * 0.99) / targetAsset.priceXof;
-
-  return {
-    kind: 'swap',
-    amountFiat: Number(sourceValueXof),
-    netFiatAmount: Number(netValueXof),
-    asset: sourceAsset.symbol,
-    targetAsset: targetAsset.symbol,
-    inputAmount: input.toString(),
-    estimatedFiat: Number(netValueXof),
-    indicativeRate: rateRatio,
-    spreadPercent: 0,
-    feePercent,
-    feeFiat,
-    estimatedAsset: Number(targetUnits) / (10 ** targetAsset.decimals),
-    estimatedAssetUnits: targetUnits.toString(),
-    slippageTolerancePercent: 0.5,
-    expiresAt: new Date(Date.now() + 15 * 60_000).toISOString(),
     mode,
   };
 }
@@ -216,7 +200,6 @@ export function canTransitionOrder(from: string, to: string): boolean {
   return (orderTransitions[from] || []).includes(to);
 }
 
-// Pure-TS SHA-256 & Base58Check for cross-platform (Web + RN + Node) address checksum verification
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 
 function sha256Bytes(data: Uint8Array): Uint8Array {
@@ -317,7 +300,6 @@ function verifyTonFriendlyAddress(str: string): boolean {
       ? Uint8Array.from(Buffer.from(b64, 'base64'))
       : Uint8Array.from(atob(b64), c => c.charCodeAt(0));
     if (bin.length !== 36) return false;
-    // CRC16-CCITT (XModem) over first 34 bytes
     let crc = 0;
     for (let i = 0; i < 34; i++) {
       crc ^= bin[i] << 8;
@@ -382,23 +364,18 @@ export function validateCryptoAddress(address: string, network: string): { valid
   return { valid: false, error: 'Réseau non supporté' };
 }
 
-export function validateOrder(input: { kind: unknown; amount?: unknown; asset: unknown; targetAsset?: unknown }) {
-  if (!['buy', 'sell', 'swap'].includes(String(input.kind))) {
-    throw new Error('Type d’opération invalide');
+export function validateOrder(input: { kind: unknown; amount?: unknown; asset: unknown }) {
+  if (!['buy', 'sell'].includes(String(input.kind))) {
+    throw new Error('Type d’opération invalide (seuls Achat et Vente sont autorisés)');
   }
-  if (input.kind === 'buy' && (typeof input.amount !== 'number' || !Number.isSafeInteger(input.amount) || input.amount < 1000 || input.amount > 5_000_000)) {
+  if (
+    input.kind === 'buy' &&
+    (typeof input.amount !== 'number' || !Number.isSafeInteger(input.amount) || input.amount < 1000 || input.amount > 5_000_000)
+  ) {
     throw new Error('Montant invalide (1 000–5 000 000 XOF)');
   }
   if (!ASSETS.some(a => a.symbol === input.asset)) {
     throw new Error('Actif source indisponible');
-  }
-  if (input.kind === 'swap') {
-    if (!input.targetAsset || !ASSETS.some(a => a.symbol === input.targetAsset)) {
-      throw new Error('Actif de destination invalide');
-    }
-    if (input.asset === input.targetAsset) {
-      throw new Error('L’actif source et l’actif de destination doivent être différents');
-    }
   }
   return true;
 }

@@ -17,7 +17,6 @@ import {
   PAYMENT_METHODS,
   createQuote,
   createSellQuote,
-  createSwapQuote,
   formatCrypto,
   formatXof,
   validateCryptoAddress,
@@ -79,21 +78,25 @@ export default function Home() {
   const [tab, setTab] = useState<Tab>('home');
   const [kind, setKind] = useState<OrderKind>('buy');
 
-  // Server capability & permissions
+  // Server capability & permissions & live market prices
   const [realOperations, setRealOperations] = useState(false);
   const [isInternal, setIsInternal] = useState(false);
   const [userDisplayName, setUserDisplayName] = useState<string | null>(null);
+  const [marketAssets, setMarketAssets] = useState<Asset[]>(ASSETS);
+  const [priceSource, setPriceSource] = useState<string>('loading');
 
   // Selected Assets & Providers
-  const [selectedAsset, setSelectedAsset] = useState<Asset>(ASSETS[0]);
-  const [targetAsset, setTargetAsset] = useState<Asset>(ASSETS[1]);
+  const [selectedAssetSymbol, setSelectedAssetSymbol] = useState<string>(ASSETS[0].symbol);
+  const selectedAsset = useMemo(
+    () => marketAssets.find(a => a.symbol === selectedAssetSymbol) || marketAssets[0],
+    [marketAssets, selectedAssetSymbol]
+  );
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>(PAYMENT_METHODS[0]);
   const [assetPickerTarget, setAssetPickerTarget] = useState<'source' | 'target' | null>(null);
 
   // Form inputs
   const [amountFiat, setAmountFiat] = useState('25000');
   const [cryptoAmount, setCryptoAmount] = useState('50');
-  const [swapSourceAmount, setSwapSourceAmount] = useState('50');
   const [receiveAddress, setReceiveAddress] = useState('');
   const [receiveMemo, setReceiveMemo] = useState('');
   const [payoutPhone, setPayoutPhone] = useState('+228 ');
@@ -107,7 +110,7 @@ export default function Home() {
   const [authRequired, setAuthRequired] = useState(false);
   const [orders, setOrders] = useState<Record<string, any>[]>([]);
   const [selectedOrder, setSelectedOrder] = useState<Record<string, any> | null>(null);
-  const [activityFilter, setActivityFilter] = useState<'all' | 'buy' | 'sell' | 'swap'>('all');
+  const [activityFilter, setActivityFilter] = useState<'all' | 'buy' | 'sell'>('all');
 
   // Settings Accordion State
   const [expandedSetting, setExpandedSetting] = useState<'kyc' | 'mfa' | 'support' | 'auth' | null>(null);
@@ -181,31 +184,26 @@ export default function Home() {
 
   const activeMode: 'demo' | 'live' = realOperations ? 'live' : 'demo';
 
-  // Live quote computation with selected payment method fee
+  // Live quote computation with live market price & selected payment method fee
   const liveQuote = useMemo(() => {
     try {
       if (kind === 'buy') {
         return amountNumber >= 1000
-          ? createQuote('buy', amountNumber, selectedAsset, paymentMethod.feePercent, activeMode)
+          ? createQuote('buy', amountNumber, selectedAsset, paymentMethod.feePercent, activeMode, selectedAsset.priceXof)
           : null;
-      } else if (kind === 'sell') {
-        return createSellQuote(cryptoAmount, selectedAsset, paymentMethod.feePercent, activeMode);
-      } else {
-        return createSwapQuote(swapSourceAmount, selectedAsset, targetAsset, activeMode);
       }
+      return createSellQuote(cryptoAmount, selectedAsset, paymentMethod.feePercent, activeMode, selectedAsset.priceXof);
     } catch {
       return null;
     }
-  }, [kind, amountNumber, cryptoAmount, swapSourceAmount, selectedAsset, targetAsset, paymentMethod.feePercent, activeMode]);
-
-  const destinationAsset = kind === 'swap' ? targetAsset : selectedAsset;
+  }, [kind, amountNumber, cryptoAmount, selectedAsset, paymentMethod.feePercent, activeMode]);
 
   const addressValidation = useMemo(() => {
-    if (kind === 'buy' || kind === 'swap') {
-      return receiveAddress.trim() ? validateCryptoAddress(receiveAddress, destinationAsset.network) : null;
+    if (kind === 'buy') {
+      return receiveAddress.trim() ? validateCryptoAddress(receiveAddress, selectedAsset.network) : null;
     }
     return null;
-  }, [kind, receiveAddress, destinationAsset.network]);
+  }, [kind, receiveAddress, selectedAsset.network]);
 
   // Helper explaining why CTA is disabled
   const disabledReason = useMemo(() => {
@@ -214,9 +212,9 @@ export default function Home() {
         ? 'Indiquez un montant minimum de 1 000 XOF.'
         : 'Indiquez un montant crypto valide supérieur à 0.';
     }
-    if (kind === 'buy' || kind === 'swap') {
+    if (kind === 'buy') {
       if (!receiveAddress.trim()) {
-        return `Saisissez votre adresse de réception ${destinationAsset.symbol} (${destinationAsset.network}).`;
+        return `Saisissez votre adresse de réception ${selectedAsset.symbol} (${selectedAsset.network}).`;
       }
       if (addressValidation && !addressValidation.valid) {
         return addressValidation.error || 'Adresse de réception invalide.';
@@ -229,20 +227,30 @@ export default function Home() {
       }
     }
     return null;
-  }, [liveQuote, kind, receiveAddress, destinationAsset, addressValidation, payoutPhone]);
+  }, [liveQuote, kind, receiveAddress, selectedAsset, addressValidation, payoutPhone]);
 
   useEffect(() => {
     quoteAttempt.current = null;
     idempotencyKey.current = null;
     setNotice(null);
-    if (kind === 'swap' && selectedAsset.symbol === targetAsset.symbol) {
-      setTargetAsset(ASSETS.find(a => a.symbol !== selectedAsset.symbol) || ASSETS[1]);
-    }
-  }, [kind, selectedAsset, targetAsset]);
+  }, [kind, selectedAssetSymbol]);
 
-  // Load saved token & server health capability
+  // Load saved token, server health & live market prices (refreshed every 60s)
   useEffect(() => {
     let cancelled = false;
+    const fetchMarket = async () => {
+      try {
+        const res = await fetch(`${API}/v1/assets`);
+        if (res.ok && !cancelled) {
+          const data = await res.json();
+          if (Array.isArray(data.items) && data.items.length) {
+            setMarketAssets(data.items);
+          }
+          if (data.priceSource) setPriceSource(String(data.priceSource));
+        }
+      } catch {}
+    };
+
     (async () => {
       try {
         const saved = await loadToken();
@@ -255,9 +263,16 @@ export default function Home() {
           setRealOperations(!!d.realOperations);
         }
       } catch {}
+      await fetchMarket();
     })();
+
+    const interval = setInterval(() => {
+      void fetchMarket();
+    }, 60_000);
+
     return () => {
       cancelled = true;
+      clearInterval(interval);
     };
   }, []);
 
@@ -337,11 +352,7 @@ export default function Home() {
     if (!telegram.inside || !mb) return;
     if (tab === 'trade' && !confirmOpen && !assetPickerTarget) {
       const label =
-        kind === 'buy'
-          ? `Acheter (${formatXof(amountNumber)} XOF)`
-          : kind === 'sell'
-          ? `Vendre ${selectedAsset.symbol}`
-          : `Swapper ${selectedAsset.symbol} → ${targetAsset.symbol}`;
+        kind === 'buy' ? `Acheter (${formatXof(amountNumber)} XOF)` : `Vendre ${selectedAsset.symbol}`;
       mb.setText(label);
       if (disabledReason || busy) mb.disable();
       else mb.enable();
@@ -354,7 +365,7 @@ export default function Home() {
     } else {
       mb.hide();
     }
-  }, [telegram, tab, confirmOpen, assetPickerTarget, kind, amountNumber, selectedAsset.symbol, targetAsset.symbol, disabledReason, busy, handleOpenConfirm]);
+  }, [telegram, tab, confirmOpen, assetPickerTarget, kind, amountNumber, selectedAsset.symbol, disabledReason, busy, handleOpenConfirm]);
 
   async function submitOrder() {
     setConfirmOpen(false);
@@ -384,9 +395,8 @@ export default function Home() {
           body: JSON.stringify({
             kind,
             amount: kind === 'buy' ? amountNumber : undefined,
-            cryptoAmount: kind === 'sell' ? cryptoAmount : kind === 'swap' ? swapSourceAmount : undefined,
+            cryptoAmount: kind === 'sell' ? cryptoAmount : undefined,
             asset: selectedAsset.symbol,
-            targetAsset: kind === 'swap' ? targetAsset.symbol : undefined,
             paymentMethod: paymentMethod.id,
             country: 'TG',
           }),
@@ -406,14 +416,13 @@ export default function Home() {
         body: JSON.stringify({
           kind,
           amount: kind === 'buy' ? amountNumber : 0,
-          cryptoAmount: kind === 'sell' ? cryptoAmount : kind === 'swap' ? swapSourceAmount : undefined,
+          cryptoAmount: kind === 'sell' ? cryptoAmount : undefined,
           asset: selectedAsset.symbol,
-          targetAsset: kind === 'swap' ? targetAsset.symbol : undefined,
           paymentMethod: paymentMethod.id,
           payoutPhone: kind === 'sell' ? payoutPhone : undefined,
           payoutName: kind === 'sell' ? payoutName : undefined,
-          address: kind === 'buy' || kind === 'swap' ? receiveAddress.trim() : undefined,
-          receiveMemo: (kind === 'buy' || kind === 'swap') && receiveMemo.trim() ? receiveMemo.trim() : undefined,
+          address: kind === 'buy' ? receiveAddress.trim() : undefined,
+          receiveMemo: kind === 'buy' && receiveMemo.trim() ? receiveMemo.trim() : undefined,
           mode: activeMode,
           quoteId: q?.id,
           channel: telegram.inside ? 'telegram' : Platform.OS === 'web' ? 'web' : 'android',
@@ -451,9 +460,8 @@ export default function Home() {
   const formattedEstimate = useMemo(() => {
     if (!liveQuote) return '0';
     if (kind === 'sell') return formatXof(liveQuote.estimatedFiat || 0);
-    const dec = kind === 'swap' ? targetAsset.displayDecimals : selectedAsset.displayDecimals;
-    return formatCrypto(liveQuote.estimatedAsset, dec);
-  }, [liveQuote, kind, targetAsset.displayDecimals, selectedAsset.displayDecimals]);
+    return formatCrypto(liveQuote.estimatedAsset, selectedAsset.displayDecimals);
+  }, [liveQuote, kind, selectedAsset.displayDecimals]);
 
   return (
     <>
@@ -630,43 +638,30 @@ export default function Home() {
                     </View>
                     <Text style={s.quickActionLabel}>{t.navSell}</Text>
                   </Pressable>
-
-                  <Pressable
-                    style={s.quickActionBtn}
-                    accessibilityRole="button"
-                    accessibilityLabel={t.navSwap}
-                    onPress={() => {
-                      setKind('swap');
-                      setTab('trade');
-                    }}
-                  >
-                    <View style={[s.quickActionIcon, { backgroundColor: C.purpleLight }]}>
-                      <Ionicons name="swap-horizontal" size={19} color={C.purple} />
-                    </View>
-                    <Text style={s.quickActionLabel}>{t.navSwap}</Text>
-                  </Pressable>
                 </View>
 
-                {/* Market Assets Grid */}
+                {/* Market Assets Grid (Real Market Prices) */}
                 <View style={s.sectionHeader}>
                   <View>
                     <Text style={s.sectionTitle}>{t.todayMarket}</Text>
-                    <Text style={s.sectionSub}>{realOperations ? t.marketSubLive : t.marketSubDemo}</Text>
+                    <Text style={s.sectionSub}>
+                      {priceSource.includes('live') ? 'Cours du marché en direct' : realOperations ? t.marketSubLive : t.marketSubDemo}
+                    </Text>
                   </View>
-                  <Text style={realOperations ? s.liveTagBadge : s.demoTag}>
-                    {realOperations ? t.modeTagLive : t.modeTagDemo}
+                  <Text style={priceSource.includes('live') || realOperations ? s.liveTagBadge : s.demoTag}>
+                    {priceSource.includes('live') ? t.modeTagLive : t.modeTagDemo}
                   </Text>
                 </View>
 
                 <View style={s.marketGrid}>
-                  {ASSETS.map(asset => (
+                  {marketAssets.map(asset => (
                     <Pressable
                       key={asset.symbol}
                       style={s.assetCard}
                       accessibilityRole="button"
                       accessibilityLabel={`${asset.name}, ${formatXof(asset.priceXof)} FCFA`}
                       onPress={() => {
-                        setSelectedAsset(asset);
+                        setSelectedAssetSymbol(asset.symbol);
                         setKind('buy');
                         setTab('trade');
                       }}
@@ -675,15 +670,37 @@ export default function Home() {
                         <View style={[s.assetIcon, { backgroundColor: `${asset.badgeColor}18` }]}>
                           <AssetVectorIcon asset={asset} size={20} />
                         </View>
-                        <View style={s.assetNetworkPill}>
-                          <Text style={s.assetNetworkText}>{asset.network}</Text>
-                        </View>
+                        {typeof asset.change24h === 'number' ? (
+                          <View
+                            style={[
+                              s.assetNetworkPill,
+                              {
+                                backgroundColor: asset.change24h >= 0 ? C.greenLight : C.dangerLight,
+                                borderColor: 'transparent',
+                              },
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                s.assetNetworkText,
+                                { color: asset.change24h >= 0 ? C.green : C.danger },
+                              ]}
+                            >
+                              {asset.change24h >= 0 ? '+' : ''}
+                              {asset.change24h.toFixed(2)}%
+                            </Text>
+                          </View>
+                        ) : (
+                          <View style={s.assetNetworkPill}>
+                            <Text style={s.assetNetworkText}>{asset.network}</Text>
+                          </View>
+                        )}
                       </View>
                       <Text style={s.assetName}>{asset.name}</Text>
                       <Text style={s.assetPrice}>
                         {formatXof(asset.priceXof)} <Text style={s.currency}>FCFA</Text>
                       </Text>
-                      <Text style={s.assetSymbol}>{asset.symbol}</Text>
+                      <Text style={s.assetSymbol}>{asset.symbol} · {asset.network}</Text>
                     </Pressable>
                   ))}
                 </View>
@@ -713,15 +730,6 @@ export default function Home() {
                       <Ionicons name="arrow-up-circle" size={15} color={kind === 'sell' ? C.greenDark : C.muted} />
                       <Text style={[s.tradeSegmentText, kind === 'sell' && s.tradeSegmentTextActive]}>{t.navSell}</Text>
                     </Pressable>
-
-                    <Pressable
-                      onPress={() => setKind('swap')}
-                      accessibilityRole="button"
-                      style={[s.tradeSegmentBtn, kind === 'swap' && s.tradeSegmentBtnActive]}
-                    >
-                      <Ionicons name="swap-horizontal" size={15} color={kind === 'swap' ? C.greenDark : C.muted} />
-                      <Text style={[s.tradeSegmentText, kind === 'swap' && s.tradeSegmentTextActive]}>{t.navSwap}</Text>
-                    </Pressable>
                   </View>
 
                   {/* Exchange Card */}
@@ -730,7 +738,7 @@ export default function Home() {
                     <View style={s.swapBox}>
                       <View style={s.swapBoxHeader}>
                         <Text style={s.swapBoxLabel}>
-                          {kind === 'buy' ? 'Vous payez' : kind === 'sell' ? 'Vous vendez' : 'Vous échangez'}
+                          {kind === 'buy' ? 'Vous payez' : 'Vous vendez'}
                         </Text>
                         <Text style={s.swapBoxBalance}>
                           {kind === 'buy' ? paymentMethod.name : `Réseau ${selectedAsset.network}`}
@@ -752,7 +760,7 @@ export default function Home() {
                             placeholderTextColor={C.mutedLight}
                             accessibilityLabel="Montant à payer en FCFA"
                           />
-                        ) : kind === 'sell' ? (
+                        ) : (
                           <TextInput
                             value={cryptoAmount}
                             onChangeText={v => {
@@ -765,20 +773,6 @@ export default function Home() {
                             placeholder="50"
                             placeholderTextColor={C.mutedLight}
                             accessibilityLabel="Montant crypto à vendre"
-                          />
-                        ) : (
-                          <TextInput
-                            value={swapSourceAmount}
-                            onChangeText={v => {
-                              setSwapSourceAmount(v);
-                              quoteAttempt.current = null;
-                              idempotencyKey.current = null;
-                            }}
-                            keyboardType="decimal-pad"
-                            style={s.swapAmountInput}
-                            placeholder="50"
-                            placeholderTextColor={C.mutedLight}
-                            accessibilityLabel="Montant crypto à échanger"
                           />
                         )}
 
@@ -828,22 +822,12 @@ export default function Home() {
                       )}
                     </View>
 
-                    {/* Floating Swap Direction Button */}
+                    {/* Floating Buy/Sell Toggle Button */}
                     <View style={s.swapDivider}>
                       <Pressable
-                        onPress={() => {
-                          if (kind === 'swap') {
-                            const temp = selectedAsset;
-                            setSelectedAsset(targetAsset);
-                            setTargetAsset(temp);
-                          } else if (kind === 'buy') {
-                            setKind('sell');
-                          } else {
-                            setKind('buy');
-                          }
-                        }}
+                        onPress={() => setKind(kind === 'buy' ? 'sell' : 'buy')}
                         accessibilityRole="button"
-                        accessibilityLabel="Inverser le sens de l’échange"
+                        accessibilityLabel="Inverser Acheter et Vendre"
                         style={s.swapCircleBtn}
                       >
                         <Ionicons name="swap-vertical" size={18} color={C.green} />
@@ -857,7 +841,7 @@ export default function Home() {
                           {kind === 'sell' ? 'Vous recevez (net)' : 'Vous recevez (estimé)'}
                         </Text>
                         <Text style={s.swapBoxBalance}>
-                          {kind === 'sell' ? paymentMethod.name : `Réseau ${destinationAsset.network}`}
+                          {kind === 'sell' ? paymentMethod.name : `Réseau ${selectedAsset.network}`}
                         </Text>
                       </View>
 
@@ -883,8 +867,8 @@ export default function Home() {
                             </>
                           ) : (
                             <>
-                              <AssetVectorIcon asset={destinationAsset} size={16} />
-                              <Text style={s.swapAssetSymbol}>{destinationAsset.symbol}</Text>
+                              <AssetVectorIcon asset={selectedAsset} size={16} />
+                              <Text style={s.swapAssetSymbol}>{selectedAsset.symbol}</Text>
                               <Ionicons name="chevron-down" size={14} color={C.muted} />
                             </>
                           )}
@@ -894,32 +878,30 @@ export default function Home() {
 
                     {/* 3. PAYMENT & RECIPIENT DETAILS */}
                     <View style={{ marginTop: 14 }}>
-                      {(kind === 'buy' || kind === 'sell') && (
-                        <View style={{ marginBottom: 10 }}>
-                          <Text style={s.selectorLabel}>
-                            {kind === 'buy' ? 'Moyen de paiement' : 'Réception Mobile Money'}
-                          </Text>
-                          <View style={s.chipGroup}>
-                            {PAYMENT_METHODS.map(method => (
-                              <Pressable
-                                key={method.id}
-                                onPress={() => setPaymentMethod(method)}
-                                style={[s.chip, paymentMethod.id === method.id && s.chipSelected]}
-                              >
-                                <View style={[s.chipBadge, { backgroundColor: method.badgeColor }]} />
-                                <Text style={[s.chipText, paymentMethod.id === method.id && s.chipTextSelected]}>
-                                  {method.name} ({method.feePercent}%)
-                                </Text>
-                              </Pressable>
-                            ))}
-                          </View>
+                      <View style={{ marginBottom: 10 }}>
+                        <Text style={s.selectorLabel}>
+                          {kind === 'buy' ? 'Moyen de paiement' : 'Réception Mobile Money'}
+                        </Text>
+                        <View style={s.chipGroup}>
+                          {PAYMENT_METHODS.map(method => (
+                            <Pressable
+                              key={method.id}
+                              onPress={() => setPaymentMethod(method)}
+                              style={[s.chip, paymentMethod.id === method.id && s.chipSelected]}
+                            >
+                              <View style={[s.chipBadge, { backgroundColor: method.badgeColor }]} />
+                              <Text style={[s.chipText, paymentMethod.id === method.id && s.chipTextSelected]}>
+                                {method.name} ({method.feePercent}%)
+                              </Text>
+                            </Pressable>
+                          ))}
                         </View>
-                      )}
+                      </View>
 
-                      {(kind === 'buy' || kind === 'swap') && (
+                      {kind === 'buy' && (
                         <View>
                           <Text style={s.selectorLabel}>
-                            Adresse de réception ({destinationAsset.symbol} · {destinationAsset.network})
+                            Adresse de réception ({selectedAsset.symbol} · {selectedAsset.network})
                           </Text>
                           <TextInput
                             value={receiveAddress}
@@ -929,7 +911,7 @@ export default function Home() {
                               idempotencyKey.current = null;
                             }}
                             autoCapitalize="none"
-                            placeholder={`Collez votre adresse ${destinationAsset.symbol}`}
+                            placeholder={`Collez votre adresse ${selectedAsset.symbol}`}
                             placeholderTextColor={C.mutedLight}
                             accessibilityLabel="Adresse crypto de réception"
                             style={s.addressInput}
@@ -949,10 +931,10 @@ export default function Home() {
                             </Text>
                           )}
 
-                          {destinationAsset.requiresMemo && (
+                          {selectedAsset.requiresMemo && (
                             <View style={{ marginTop: 8 }}>
                               <Text style={s.selectorLabel}>
-                                Mémo / Destination Tag ({destinationAsset.symbol} — si requis par votre wallet)
+                                Mémo / Destination Tag ({selectedAsset.symbol} — si requis par votre wallet)
                               </Text>
                               <TextInput
                                 value={receiveMemo}
@@ -1002,19 +984,13 @@ export default function Home() {
                       <View style={s.tradeSummaryRow}>
                         <Text style={s.tradeSummaryLabel}>Taux appliqué (spread {liveQuote?.spreadPercent ?? 1.5}%)</Text>
                         <Text style={s.tradeSummaryValue}>
-                          {kind === 'swap'
-                            ? `1 ${selectedAsset.symbol} ≈ ${
-                                liveQuote?.indicativeRate ? formatCrypto(liveQuote.indicativeRate, 4) : '?'
-                              } ${targetAsset.symbol}`
-                            : `1 ${selectedAsset.symbol} = ${formatXof(liveQuote?.indicativeRate || selectedAsset.priceXof)} XOF`}
+                          {`1 ${selectedAsset.symbol} = ${formatXof(liveQuote?.indicativeRate || selectedAsset.priceXof)} XOF`}
                         </Text>
                       </View>
 
                       <View style={s.tradeSummaryRow}>
                         <Text style={s.tradeSummaryLabel}>
-                          {kind === 'swap'
-                            ? 'Frais de conversion (1%)'
-                            : `Frais ${paymentMethod.name} (${paymentMethod.feePercent}%)`}
+                          {`Frais ${paymentMethod.name} (${paymentMethod.feePercent}%)`}
                         </Text>
                         <Text style={s.tradeSummaryHighlight}>
                           {liveQuote ? `${formatXof(liveQuote.feeFiat)} XOF` : '—'}
@@ -1041,11 +1017,7 @@ export default function Home() {
                         ) : (
                           <>
                             <Text style={s.primaryButtonText}>
-                              {kind === 'buy'
-                                ? 'Acheter maintenant'
-                                : kind === 'sell'
-                                ? 'Vendre maintenant'
-                                : 'Confirmer le swap'}
+                              {kind === 'buy' ? 'Acheter maintenant' : 'Vendre maintenant'}
                             </Text>
                             <Ionicons name="arrow-forward" size={18} color={C.limeDark} />
                           </>
@@ -1096,14 +1068,14 @@ export default function Home() {
                           {realOperations ? t.modeTagLive : t.modeTagDemo}
                         </Text>
                       </View>
-                      {ASSETS.map((a, idx) => (
+                      {marketAssets.map((a, idx) => (
                         <Pressable
                           key={a.symbol}
-                          onPress={() => setSelectedAsset(a)}
+                          onPress={() => setSelectedAssetSymbol(a.symbol)}
                           style={[
                             s.settingsRow,
                             { paddingHorizontal: 4, paddingVertical: 10, minHeight: 48 },
-                            idx === ASSETS.length - 1 && s.settingsRowLast,
+                            idx === marketAssets.length - 1 && s.settingsRowLast,
                           ]}
                         >
                           <View style={[s.settingsIconBox, { backgroundColor: `${a.badgeColor}18`, width: 32, height: 32 }]}>
@@ -1128,14 +1100,14 @@ export default function Home() {
             {tab === 'activity' && (
               <>
                 <View style={s.filterRow}>
-                  {(['all', 'buy', 'sell', 'swap'] as const).map(f => (
+                  {(['all', 'buy', 'sell'] as const).map(f => (
                     <Pressable
                       key={f}
                       onPress={() => setActivityFilter(f)}
                       style={[s.filterChip, activityFilter === f && s.filterChipActive]}
                     >
                       <Text style={[s.filterText, activityFilter === f && s.filterTextActive]}>
-                        {f === 'all' ? 'Toutes' : f.toUpperCase()}
+                        {f === 'all' ? 'Toutes' : f === 'buy' ? 'ACHETER' : 'VENDRE'}
                       </Text>
                     </Pressable>
                   ))}
@@ -1667,14 +1639,10 @@ export default function Home() {
           <View style={s.stickyCtaBar}>
             <View style={{ flex: 1 }}>
               <Text style={{ fontSize: 11, fontWeight: '700', color: C.muted }}>
-                {kind === 'buy' ? 'Total à payer' : kind === 'sell' ? 'Net à recevoir' : 'Vous recevez'}
+                {kind === 'buy' ? 'Total à payer' : 'Net à recevoir'}
               </Text>
               <Text style={{ fontSize: 15, fontWeight: '900', color: C.ink }} numberOfLines={1}>
-                {kind === 'buy'
-                  ? `${formatXof(amountNumber)} XOF`
-                  : kind === 'sell'
-                  ? `${formattedEstimate} XOF`
-                  : `${formattedEstimate} ${targetAsset.symbol}`}
+                {kind === 'buy' ? `${formatXof(amountNumber)} XOF` : `${formattedEstimate} XOF`}
               </Text>
             </View>
             <Pressable
@@ -1691,9 +1659,7 @@ export default function Home() {
                 <ActivityIndicator color={C.limeDark} />
               ) : (
                 <>
-                  <Text style={s.primaryButtonText}>
-                    {kind === 'buy' ? 'Acheter' : kind === 'sell' ? 'Vendre' : 'Swapper'}
-                  </Text>
+                  <Text style={s.primaryButtonText}>{kind === 'buy' ? 'Acheter' : 'Vendre'}</Text>
                   <Ionicons name="arrow-forward" size={16} color={C.limeDark} />
                 </>
               )}
@@ -1795,44 +1761,18 @@ export default function Home() {
                     <View style={{ flex: 1, height: 1, backgroundColor: C.line }} />
                   </View>
 
-                  {ASSETS.map(asset => {
+                  {marketAssets.map(asset => {
                     const isCurrent =
                       assetPickerTarget === 'source'
-                        ? kind !== 'buy' && selectedAsset.symbol === asset.symbol
-                        : kind === 'buy'
-                        ? selectedAsset.symbol === asset.symbol
-                        : kind === 'swap' && targetAsset.symbol === asset.symbol;
+                        ? kind === 'sell' && selectedAsset.symbol === asset.symbol
+                        : kind === 'buy' && selectedAsset.symbol === asset.symbol;
 
                     return (
                       <Pressable
                         key={asset.symbol}
                         onPress={() => {
-                          if (assetPickerTarget === 'source') {
-                            setSelectedAsset(asset);
-                            if (kind === 'buy') {
-                              setKind('swap');
-                              if (targetAsset.symbol === asset.symbol) {
-                                setTargetAsset(ASSETS.find(a => a.symbol !== asset.symbol) || ASSETS[1]);
-                              }
-                            } else if (kind === 'swap' && targetAsset.symbol === asset.symbol) {
-                              setTargetAsset(ASSETS.find(a => a.symbol !== asset.symbol) || ASSETS[1]);
-                            }
-                          } else {
-                            if (kind === 'buy') {
-                              setSelectedAsset(asset);
-                            } else if (kind === 'sell') {
-                              setKind('swap');
-                              setTargetAsset(asset);
-                              if (selectedAsset.symbol === asset.symbol) {
-                                setSelectedAsset(ASSETS.find(a => a.symbol !== asset.symbol) || ASSETS[0]);
-                              }
-                            } else {
-                              setTargetAsset(asset);
-                              if (selectedAsset.symbol === asset.symbol) {
-                                setSelectedAsset(ASSETS.find(a => a.symbol !== asset.symbol) || ASSETS[0]);
-                              }
-                            }
-                          }
+                          setSelectedAssetSymbol(asset.symbol);
+                          setKind(assetPickerTarget === 'source' ? 'sell' : 'buy');
                           setAssetPickerTarget(null);
                           quoteAttempt.current = null;
                           idempotencyKey.current = null;
@@ -1887,19 +1827,13 @@ export default function Home() {
                   <View style={s.quoteRow}>
                     <Text style={s.quoteLabel}>Opération</Text>
                     <Text style={s.quoteValue}>
-                      {kind === 'buy'
-                        ? `Achat ${selectedAsset.symbol}`
-                        : kind === 'sell'
-                        ? `Vente ${selectedAsset.symbol}`
-                        : `Swap ${selectedAsset.symbol} → ${targetAsset.symbol}`}
+                      {kind === 'buy' ? `Achat ${selectedAsset.symbol}` : `Vente ${selectedAsset.symbol}`}
                     </Text>
                   </View>
                   <View style={s.quoteRow}>
                     <Text style={s.quoteLabel}>Montant envoyé</Text>
                     <Text style={s.quoteValue}>
-                      {kind === 'buy'
-                        ? `${formatXof(amountNumber)} XOF`
-                        : `${kind === 'sell' ? cryptoAmount : swapSourceAmount} ${selectedAsset.symbol}`}
+                      {kind === 'buy' ? `${formatXof(amountNumber)} XOF` : `${cryptoAmount} ${selectedAsset.symbol}`}
                     </Text>
                   </View>
                   <View style={s.quoteRow}>
@@ -1909,12 +1843,12 @@ export default function Home() {
                   <View style={s.quoteRow}>
                     <Text style={s.quoteLabel}>Montant estimé reçu</Text>
                     <Text style={[s.quoteValue, { color: C.green, fontWeight: '900' }]}>
-                      {formattedEstimate} {kind === 'sell' ? 'XOF' : destinationAsset.symbol}
+                      {formattedEstimate} {kind === 'sell' ? 'XOF' : selectedAsset.symbol}
                     </Text>
                   </View>
-                  {(kind === 'buy' || kind === 'swap') && (
+                  {kind === 'buy' && (
                     <View style={s.quoteRow}>
-                      <Text style={s.quoteLabel}>Wallet ({destinationAsset.network})</Text>
+                      <Text style={s.quoteLabel}>Wallet ({selectedAsset.network})</Text>
                       <Text style={[s.quoteValue, { maxWidth: 220 }]} numberOfLines={2}>
                         {receiveAddress.trim()}
                         {receiveMemo.trim() ? ` (Mémo: ${receiveMemo.trim()})` : ''}
@@ -2048,7 +1982,7 @@ export default function Home() {
                 )}
 
                 {/* Deposit Address (Only when real configured address exists, otherwise clear simulation message) */}
-                {(selectedOrder.kind === 'sell' || selectedOrder.kind === 'swap') && (
+                {selectedOrder.kind === 'sell' && (
                   <View style={s.depositCard}>
                     <Text style={s.depositTitle}>Dépôt crypto :</Text>
                     {selectedOrder.deposit_address ? (

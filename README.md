@@ -3,7 +3,7 @@
 Plateforme d’échange de crypto-actifs pour l’Afrique de l’Ouest (XOF) avec livraison directe vers wallet externe :
 - **Achat de cryptos** via Mobile Money (T-Money, Moov Flooz, MTN MoMo, Wave) et carte bancaire.
 - **Vente de cryptos** vers Mobile Money.
-- **Swap Crypto ⇄ Crypto** sur le périmètre technique (en attente d’activation partenaire en production).
+- **Prix du marché en direct** (cours CoinGecko / CryptoCompare convertis en XOF au taux fixe EUR/XOF BCEAO).
 
 Interfaces partagées : **Site Web (Netlify)**, **Telegram Mini App (Vercel)** et **Application Mobile (Expo Android/iOS)** connectées à l’**API Express + PostgreSQL (Render)**.
 

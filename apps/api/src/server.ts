@@ -15,11 +15,11 @@ import {
 } from 'node:crypto';
 import {
   ASSETS,
+  EUR_TO_XOF_RATE,
   PAYMENT_METHODS,
   canTransitionOrder,
   createQuote,
   createSellQuote,
-  createSwapQuote,
   parseUnits,
   validateCryptoAddress,
   validateOrder,
@@ -522,16 +522,97 @@ app.get(
   })
 );
 
+type MarketSnapshot = {
+  prices: Record<string, { priceXof: number; change24h?: number }>;
+  source: string;
+  updatedAt: string;
+  fetchedAtMs: number;
+};
+
+let cachedMarket: MarketSnapshot | null = null;
+
+async function getLiveMarketSnapshot(): Promise<MarketSnapshot> {
+  const now = Date.now();
+  if (cachedMarket && now - cachedMarket.fetchedAtMs < 60_000) {
+    return cachedMarket;
+  }
+
+  const fallbackPrices: Record<string, { priceXof: number; change24h?: number }> = {};
+  for (const a of ASSETS) fallbackPrices[a.symbol] = { priceXof: a.priceXof };
+
+  if (isTest) {
+    return { prices: fallbackPrices, source: 'test-reference', updatedAt: new Date(now).toISOString(), fetchedAtMs: now };
+  }
+
+  try {
+    const ids = ASSETS.map(a => a.coingeckoId).join(',');
+    const res = await fetch(
+      `https://api.coingecko.com/api/v3/simple/price?ids=${encodeURIComponent(ids)}&vs_currencies=eur&include_24hr_change=true`,
+      { signal: AbortSignal.timeout(5000) }
+    );
+    if (res.ok) {
+      const data = (await res.json()) as Record<string, { eur?: number; eur_24h_change?: number }>;
+      const prices: Record<string, { priceXof: number; change24h?: number }> = {};
+      for (const a of ASSETS) {
+        const entry = data[a.coingeckoId];
+        if (entry && typeof entry.eur === 'number' && entry.eur > 0) {
+          prices[a.symbol] = {
+            priceXof: Math.max(1, Math.round(entry.eur * EUR_TO_XOF_RATE)),
+            change24h: typeof entry.eur_24h_change === 'number' ? Number(entry.eur_24h_change.toFixed(2)) : undefined,
+          };
+        } else {
+          prices[a.symbol] = { priceXof: a.priceXof };
+        }
+      }
+      cachedMarket = { prices, source: 'coingecko-live', updatedAt: new Date(now).toISOString(), fetchedAtMs: now };
+      return cachedMarket;
+    }
+  } catch {}
+
+  try {
+    const fsyms = ASSETS.map(a => a.symbol).join(',');
+    const res = await fetch(
+      `https://min-api.cryptocompare.com/data/pricemultifull?fsyms=${encodeURIComponent(fsyms)}&tsyms=EUR`,
+      { signal: AbortSignal.timeout(5000) }
+    );
+    if (res.ok) {
+      const json = (await res.json()) as { RAW?: Record<string, { EUR?: { PRICE?: number; CHANGEPCT24HOUR?: number } }> };
+      const raw = json.RAW || {};
+      const prices: Record<string, { priceXof: number; change24h?: number }> = {};
+      for (const a of ASSETS) {
+        const eur = raw[a.symbol]?.EUR;
+        if (eur && typeof eur.PRICE === 'number' && eur.PRICE > 0) {
+          prices[a.symbol] = {
+            priceXof: Math.max(1, Math.round(eur.PRICE * EUR_TO_XOF_RATE)),
+            change24h: typeof eur.CHANGEPCT24HOUR === 'number' ? Number(eur.CHANGEPCT24HOUR.toFixed(2)) : undefined,
+          };
+        } else {
+          prices[a.symbol] = { priceXof: a.priceXof };
+        }
+      }
+      cachedMarket = { prices, source: 'cryptocompare-live', updatedAt: new Date(now).toISOString(), fetchedAtMs: now };
+      return cachedMarket;
+    }
+  } catch {}
+
+  return cachedMarket || { prices: fallbackPrices, source: 'fallback', updatedAt: new Date(now).toISOString(), fetchedAtMs: now };
+}
+
 app.get(
   '/v1/assets',
   asyncRoute(async (_req, res) => {
-    if (pool) {
-      const r = await query(
-        'SELECT a.id,a.symbol,a.name,a.decimals,a.network_id AS network,a.enabled,a.min_amount,a.max_amount FROM assets a WHERE a.enabled ORDER BY a.symbol'
-      );
-      if (r.rowCount) return res.json({ items: r.rows });
-    }
-    res.json({ items: ASSETS.map(a => ({ ...a, enabled: realOpsEnabled })) });
+    const market = await getLiveMarketSnapshot();
+    const items = ASSETS.map(a => ({
+      ...a,
+      priceXof: market.prices[a.symbol]?.priceXof ?? a.priceXof,
+      change24h: market.prices[a.symbol]?.change24h,
+      enabled: realOpsEnabled,
+    }));
+    res.json({
+      items,
+      priceSource: market.source,
+      updatedAt: market.updatedAt,
+    });
   })
 );
 
@@ -1327,12 +1408,15 @@ app.post(
   '/v1/quotes',
   optionalAuth,
   asyncRoute(async (req, res) => {
-    const { kind, amount, cryptoAmount, asset: symbol, targetAsset: targetSymbol, paymentMethod: paymentMethodId } =
-      req.body || {};
-    if (!['buy', 'sell', 'swap'].includes(String(kind))) return sendError(res, 400, 'Type d’opération invalide');
+    const { kind, amount, cryptoAmount, asset: symbol, paymentMethod: paymentMethodId } = req.body || {};
+    if (!['buy', 'sell'].includes(String(kind))) {
+      return sendError(res, 400, 'Type d’opération invalide (seuls Achat et Vente sont supportés)');
+    }
     const asset = ASSETS.find(a => a.symbol === symbol);
     if (!asset) return sendError(res, 400, 'Actif source indisponible');
 
+    const market = await getLiveMarketSnapshot();
+    const livePriceXof = market.prices[asset.symbol]?.priceXof ?? asset.priceXof;
     const method = PAYMENT_METHODS.find(m => m.id === paymentMethodId) || PAYMENT_METHODS[0];
     let quote;
     let inputUnits: string;
@@ -1344,39 +1428,27 @@ app.post(
       } catch (e) {
         return sendError(res, 400, e instanceof Error ? e.message : 'Montant invalide');
       }
-      quote = createQuote(kind, amount, asset, method.feePercent, realOpsEnabled ? 'live' : 'demo');
+      quote = createQuote(kind, amount, asset, method.feePercent, realOpsEnabled ? 'live' : 'demo', livePriceXof);
       inputUnits = String(amount);
       fiatAmount = amount;
-    } else if (kind === 'sell') {
+    } else {
       if (typeof cryptoAmount !== 'string') return sendError(res, 400, 'Montant crypto requis');
       const units = parseUnits(cryptoAmount, asset.decimals);
       if (units === null || units <= 0n) return sendError(res, 400, 'Montant crypto invalide ou trop précis');
       inputUnits = units.toString();
-      quote = createSellQuote(cryptoAmount, asset, method.feePercent, realOpsEnabled ? 'live' : 'demo');
+      quote = createSellQuote(cryptoAmount, asset, method.feePercent, realOpsEnabled ? 'live' : 'demo', livePriceXof);
       if (!quote) return sendError(res, 400, 'Devis crypto invalide');
       fiatAmount = quote.estimatedFiat!;
       if (fiatAmount > 5_000_000) return sendError(res, 400, 'Montant supérieur au plafond journalier (5 000 000 XOF)');
-    } else {
-      const targetAssetObj = ASSETS.find(a => a.symbol === targetSymbol);
-      if (!targetAssetObj) return sendError(res, 400, 'Actif cible indisponible');
-      if (asset.symbol === targetAssetObj.symbol) return sendError(res, 400, 'L’actif source et cible doivent être différents');
-      if (typeof cryptoAmount !== 'string') return sendError(res, 400, 'Montant crypto source requis');
-      const units = parseUnits(cryptoAmount, asset.decimals);
-      if (units === null || units <= 0n) return sendError(res, 400, 'Montant crypto source invalide');
-      inputUnits = units.toString();
-      quote = createSwapQuote(cryptoAmount, asset, targetAssetObj, realOpsEnabled ? 'live' : 'demo');
-      if (!quote) return sendError(res, 400, 'Devis de swap indisponible');
-      fiatAmount = quote.amountFiat;
     }
 
     if (!pool) {
       const id = randomUUID();
-      const stored = { id, userId: req.user?.id || null, ...quote, inputUnits, targetSymbol: targetSymbol || null, country: 'TG' };
+      const stored = { id, userId: req.user?.id || null, ...quote, inputUnits, priceSource: market.source, country: 'TG' };
       memoryQuotes.set(id, stored);
       return res.json({
         ...stored,
-        source: 'indicative-demo',
-        warning: 'Taux indicatif (mode démonstration sans base configurée)',
+        source: market.source,
         realOperations: false,
       });
     }
@@ -1391,14 +1463,13 @@ app.post(
       realOpsEnabled && !!enabled.rowCount && !!countryRow.rows[0]?.enabled && !!countryRow.rows[0]?.legal_reviewed;
     const id = randomUUID();
     const row = await query(
-      'INSERT INTO quotes(id,user_id,kind,country,source_asset,target_asset,fiat_amount,rate,fee,estimated_crypto,mode,input_amount,estimated_fiat,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING *',
+      'INSERT INTO quotes(id,user_id,kind,country,source_asset,target_asset,fiat_amount,rate,fee,estimated_crypto,mode,input_amount,estimated_fiat,expires_at) VALUES($1,$2,$3,$4,$5,NULL,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *',
       [
         id,
         req.user?.id || null,
         kind,
         country,
         symbol,
-        targetSymbol || null,
         fiatAmount,
         quote.indicativeRate.toFixed(18),
         quote.feeFiat,
@@ -1413,7 +1484,7 @@ app.post(
       ...row.rows[0],
       feePercent: quote.feePercent,
       spreadPercent: quote.spreadPercent,
-      warning: activeForReal ? undefined : 'Taux indicatifs en mode démonstration (opérations réelles non activées)',
+      priceSource: market.source,
       realOperations: activeForReal,
     });
   })
@@ -1430,7 +1501,6 @@ app.post(
       address,
       receiveMemo,
       channel = 'web',
-      targetAsset: targetSymbol,
       paymentMethod,
       payoutPhone,
       payoutName,
@@ -1454,19 +1524,8 @@ app.post(
       const source = ASSETS.find(a => a.symbol === symbol);
       const units = source ? parseUnits(cryptoAmount, source.decimals) : null;
       if (!source || !units || units <= 0n) return sendError(res, 400, 'Montant ou actif crypto invalide');
-    } else if (kind === 'swap') {
-      const source = ASSETS.find(a => a.symbol === symbol);
-      const target = ASSETS.find(a => a.symbol === targetSymbol);
-      if (!source || !target || source.symbol === target.symbol) {
-        return sendError(res, 400, 'Actifs de swap incompatibles');
-      }
-      const units = parseUnits(cryptoAmount, source.decimals);
-      if (!units || units <= 0n) return sendError(res, 400, 'Montant source invalide');
-      if (!address || !checkAddress(address, target.network)) {
-        return sendError(res, 400, 'Adresse de destination invalide pour l’actif cible');
-      }
     } else {
-      return sendError(res, 400, 'Type d’opération invalide');
+      return sendError(res, 400, 'Type d’opération invalide (seuls Achat et Vente sont autorisés)');
     }
 
     const effectiveMode = realOpsEnabled ? 'live' : 'demo';
@@ -1477,10 +1536,9 @@ app.post(
     const key = asText(req.header('Idempotency-Key'), 200);
     if (!key) return sendError(res, 400, 'Idempotency-Key obligatoire');
     const requestHash = sha(
-      JSON.stringify({ kind, amount, cryptoAmount, symbol, targetSymbol, quoteId, address: asText(address, 160), cleanMemo })
+      JSON.stringify({ kind, amount, cryptoAmount, symbol, quoteId, address: asText(address, 160), cleanMemo })
     );
 
-    // Real deposit addresses must come from configured vault/partner environment, never random fake bytes
     const configuredDeposit = realOpsEnabled
       ? asText(process.env[`DEPOSIT_ADDRESS_${symbol}`], 160) || null
       : null;
@@ -1522,8 +1580,6 @@ app.post(
         crypto_amount: quoteObj?.estimatedAssetUnits || cryptoAmount,
         crypto_asset: symbol,
         asset: symbol,
-        target_asset: targetSymbol || null,
-        targetAsset: targetSymbol || null,
         paymentMethod: method.id,
         payoutPhone: payoutPhone || null,
         payoutName: payoutName || null,
@@ -1568,7 +1624,7 @@ app.post(
       const fiatAmount = String(quote.fiat_amount);
       const sourceUnits = kind === 'buy' ? null : units;
       const created = await client.query(
-        'INSERT INTO orders(id,user_id,quote_id,kind,country,channel,status,mode,fiat_amount,crypto_asset,crypto_amount,source_crypto_amount,target_asset,receive_address,receive_memo,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING *',
+        'INSERT INTO orders(id,user_id,quote_id,kind,country,channel,status,mode,fiat_amount,crypto_asset,crypto_amount,source_crypto_amount,target_asset,receive_address,receive_memo,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NULL,$13,$14,$15) RETURNING *',
         [
           id,
           req.user!.id,
@@ -1582,7 +1638,6 @@ app.post(
           symbol,
           quote.estimated_crypto,
           sourceUnits,
-          targetSymbol || null,
           asText(address, 160) || null,
           cleanMemo,
           quote.expires_at,
