@@ -592,6 +592,38 @@ async function getLiveMarketSnapshot(): Promise<MarketSnapshot> {
     }
   } catch {}
 
+  // Binance public market data fallback. Prices are read in USDT then converted
+  // to EUR through the EURUSDT spot pair before applying the fixed XOF rate.
+  try {
+    const symbols = ['EURUSDT', 'USDCUSDT', 'SOLUSDT', 'TONUSDT', 'BNBUSDT', 'TRXUSDT', 'XRPUSDT', 'DOGEUSDT'];
+    const res = await fetch(
+      `https://data-api.binance.vision/api/v3/ticker/price?symbols=${encodeURIComponent(JSON.stringify(symbols))}`,
+      { signal: AbortSignal.timeout(5000) }
+    );
+    if (res.ok) {
+      const rows = (await res.json()) as { symbol: string; price: string }[];
+      const values = new Map(rows.map(row => [row.symbol, Number(row.price)]));
+      const eurUsdt = values.get('EURUSDT');
+      if (eurUsdt && eurUsdt > 0) {
+        const prices: Record<string, { priceXof: number }> = {};
+        const pairs: Record<string, string> = {
+          USDT: '', USDC: 'USDCUSDT', SOL: 'SOLUSDT', TON: 'TONUSDT',
+          BNB: 'BNBUSDT', TRX: 'TRXUSDT', XRP: 'XRPUSDT', DOGE: 'DOGEUSDT',
+        };
+        for (const [symbol, pair] of Object.entries(pairs)) {
+          const usdtPrice = pair ? values.get(pair) : 1;
+          if (usdtPrice && usdtPrice > 0) {
+            prices[symbol] = { priceXof: Math.max(1, Math.round((usdtPrice / eurUsdt) * EUR_TO_XOF_RATE)) };
+          }
+        }
+        if (Object.keys(prices).length) {
+          cachedMarket = { prices, source: 'binance-live', updatedAt: new Date(now).toISOString(), fetchedAtMs: now };
+          return cachedMarket;
+        }
+      }
+    }
+  } catch {}
+
   return { prices: {}, source: 'unavailable', updatedAt: new Date(now).toISOString(), fetchedAtMs: now };
 }
 

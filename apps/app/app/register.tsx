@@ -172,21 +172,20 @@ export default function RegisterScreen() {
             contentContainerStyle={[s.contentInner, { maxWidth: 480, paddingTop: 20 }]}
             showsVerticalScrollIndicator={false}
           >
-            <View style={{ alignItems: 'center', marginBottom: 20 }}>
-              <View style={[s.logo, { width: 46, height: 46, borderRadius: 13, marginBottom: 10 }]}>
-                <Text style={[s.logoText, { fontSize: 22 }]}>A</Text>
-              </View>
-              <Text style={{ fontSize: 22, fontWeight: '900', color: C.ink, letterSpacing: -0.3 }}>
-                {otpStep ? 'Confirmez votre numéro' : 'Rejoignez Afribuild'}
+            <View style={s.registerHero}>
+              <Text style={s.registerHeroEyebrow}>AFRIBUILD EXCHANGE · XOF</Text>
+              <Text style={s.registerHeroTitle}>
+                {otpStep ? 'Confirmez votre numéro' : 'Votre compte, en quelques étapes'}
               </Text>
-              <Text style={{ fontSize: 13, color: C.muted, marginTop: 4, textAlign: 'center' }}>
+              <Text style={s.registerHeroSub}>
                 {otpStep
                   ? `Saisissez le code à 6 chiffres envoyé au ${fullPhone}`
-                  : 'Livraison directe vers votre wallet externe pour l’Afrique'}
+                  : 'Achetez et vendez vos cryptos avec des frais affichés avant confirmation.'}
               </Text>
+              {!otpStep && <View style={s.registerSecure}><Ionicons name="shield-checkmark" size={15} color="#A7F3D0" /><Text style={s.registerSecureText}>Inscription sécurisée · vérification par SMS</Text></View>}
             </View>
 
-            <View style={[s.tradeCard, { padding: 20 }]}>
+            <View style={[s.tradeCard, { padding: 22, borderRadius: 20 }]}>
               {otpStep ? (
                 <>
                   <View style={{ marginBottom: 14 }}>
@@ -267,14 +266,15 @@ export default function RegisterScreen() {
 
                   <View style={{ marginBottom: 12 }}>
                     <Text style={s.selectorLabel}>Pays de résidence</Text>
-                    <View style={s.chipGroup}>
+                    <View style={s.registerCountryGrid}>
                       {COUNTRIES.map(c => (
                         <Pressable
                           key={c.code}
                           onPress={() => setCountry(c)}
-                          style={[s.chip, country.code === c.code && s.chipSelected]}
+                          style={[s.registerCountry, country.code === c.code && s.registerCountrySelected]}
                         >
-                          <Text style={[s.chipText, country.code === c.code && s.chipTextSelected]}>{c.name}</Text>
+                          <Text style={[s.registerCountryName, country.code === c.code && s.chipTextSelected]}>{c.name.split(' (')[0]}</Text>
+                          <Text style={[s.registerCountryCode, country.code === c.code && s.chipTextSelected]}>{c.prefix}</Text>
                         </Pressable>
                       ))}
                     </View>

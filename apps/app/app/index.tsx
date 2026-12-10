@@ -191,7 +191,7 @@ export default function Home() {
 
   // Live quote computation with live market price & selected payment method fee
   const liveQuote = useMemo(() => {
-    if (!hasLivePrices || !priceSource.includes('live')) return null;
+    if (!hasLivePrices || !priceSource.includes('live') || !(Number(selectedAsset.priceXof) > 0)) return null;
     try {
       if (kind === 'buy') {
         return amountNumber >= 500
@@ -660,7 +660,7 @@ export default function Home() {
                       {hasLivePrices ? 'Cours réels du marché · actualisés automatiquement' : 'Cours du marché indisponibles'}
                     </Text>
                   </View>
-                  <Text style={hasLivePrices ? s.liveTagBadge : s.demoTag}>{hasLivePrices ? 'EN DIRECT' : 'INDISPONIBLE'}</Text>
+                  <Text style={hasLivePrices ? s.liveTagBadge : s.unavailableTag}>{hasLivePrices ? 'EN DIRECT' : 'INDISPONIBLE'}</Text>
                 </View>
 
                 <View style={s.marketGrid}>
@@ -721,6 +721,14 @@ export default function Home() {
             {tab === 'trade' && (
               <View style={isWide ? s.desktopTwoCol : undefined}>
                 <View style={[s.tradeContainer, isWide && { flex: 1.25, maxWidth: 580 }]}>
+                  <View style={s.tradeInfo}>
+                    <View style={s.tradeInfoIcon}><Ionicons name="pulse" size={19} color={C.green} /></View>
+                    <View style={{ flex: 1 }}>
+                      <Text style={s.tradeInfoTitle}>{hasLivePrices ? 'Cours du marché en direct' : 'Cours du marché indisponibles'}</Text>
+                      <Text style={s.tradeInfoSub}>{kind === 'buy' ? 'Achat à partir de 500 XOF · frais affichés avant confirmation' : 'Le montant reçu est calculé après frais'}</Text>
+                    </View>
+                    <Text style={hasLivePrices ? s.liveTagBadge : s.unavailableTag}>{hasLivePrices ? 'LIVE' : '—'}</Text>
+                  </View>
                   {/* Segmented Controller */}
                   <View style={s.tradeSegment}>
                     <Pressable
@@ -813,7 +821,7 @@ export default function Home() {
 
                       {kind === 'buy' && (
                         <View style={s.quickAmounts}>
-                          {[500, 10000, 25000, 50000, 100000].map(v => (
+                          {[500, 10000, 25000, 50000].map(v => (
                             <Pressable
                               key={v}
                               onPress={() => {
@@ -1179,7 +1187,7 @@ export default function Home() {
 
             {/* TAB: PARAMÈTRES */}
             {tab === 'settings' && (
-              <View style={{ maxWidth: 540, width: '100%', alignSelf: 'center' }}>
+              <View style={{ maxWidth: 680, width: '100%', alignSelf: 'center' }}>
                 <View style={s.settingsProfileCard}>
                   <View style={s.settingsAvatar}>
                     <Text style={s.settingsAvatarText}>{token ? '✓' : 'A'}</Text>
