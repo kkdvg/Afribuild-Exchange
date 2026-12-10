@@ -84,6 +84,7 @@ export default function Home() {
   const [userDisplayName, setUserDisplayName] = useState<string | null>(null);
   const [marketAssets, setMarketAssets] = useState<Asset[]>(ASSETS);
   const [priceSource, setPriceSource] = useState<string>('loading');
+  const [hasLivePrices, setHasLivePrices] = useState(false);
 
   // Selected Assets & Providers
   const [selectedAssetSymbol, setSelectedAssetSymbol] = useState<string>(ASSETS[0].symbol);
@@ -186,6 +187,7 @@ export default function Home() {
 
   // Live quote computation with live market price & selected payment method fee
   const liveQuote = useMemo(() => {
+    if (!hasLivePrices || !priceSource.includes('live')) return null;
     try {
       if (kind === 'buy') {
         return amountNumber >= 1000
@@ -196,7 +198,7 @@ export default function Home() {
     } catch {
       return null;
     }
-  }, [kind, amountNumber, cryptoAmount, selectedAsset, paymentMethod.feePercent, activeMode]);
+  }, [kind, amountNumber, cryptoAmount, selectedAsset, paymentMethod.feePercent, activeMode, hasLivePrices, priceSource]);
 
   const addressValidation = useMemo(() => {
     if (kind === 'buy') {
@@ -243,12 +245,18 @@ export default function Home() {
         const res = await fetch(`${API}/v1/assets`);
         if (res.ok && !cancelled) {
           const data = await res.json();
+          const live = typeof data.priceSource === 'string' && data.priceSource.includes('live');
+          setHasLivePrices(live && Array.isArray(data.items) && data.items.some((item: any) => Number(item.priceXof) > 0));
           if (Array.isArray(data.items) && data.items.length) {
             setMarketAssets(data.items);
           }
           if (data.priceSource) setPriceSource(String(data.priceSource));
+        } else if (!cancelled) {
+          setHasLivePrices(false);
         }
-      } catch {}
+      } catch {
+        if (!cancelled) setHasLivePrices(false);
+      }
     };
 
     (async () => {
@@ -645,12 +653,10 @@ export default function Home() {
                   <View>
                     <Text style={s.sectionTitle}>{t.todayMarket}</Text>
                     <Text style={s.sectionSub}>
-                      {priceSource.includes('live') ? 'Cours du marché en direct' : realOperations ? t.marketSubLive : t.marketSubDemo}
+                      {hasLivePrices ? 'Cours réels du marché · actualisés automatiquement' : 'Cours du marché indisponibles'}
                     </Text>
                   </View>
-                  <Text style={priceSource.includes('live') || realOperations ? s.liveTagBadge : s.demoTag}>
-                    {priceSource.includes('live') ? t.modeTagLive : t.modeTagDemo}
-                  </Text>
+                  <Text style={hasLivePrices ? s.liveTagBadge : s.demoTag}>{hasLivePrices ? 'EN DIRECT' : 'INDISPONIBLE'}</Text>
                 </View>
 
                 <View style={s.marketGrid}>
@@ -659,7 +665,7 @@ export default function Home() {
                       key={asset.symbol}
                       style={s.assetCard}
                       accessibilityRole="button"
-                      accessibilityLabel={`${asset.name}, ${formatXof(asset.priceXof)} FCFA`}
+                      accessibilityLabel={`${asset.name}, ${hasLivePrices && Number(asset.priceXof) > 0 ? `${formatXof(asset.priceXof)} FCFA` : 'cours indisponible'}`}
                       onPress={() => {
                         setSelectedAssetSymbol(asset.symbol);
                         setKind('buy');
@@ -698,7 +704,7 @@ export default function Home() {
                       </View>
                       <Text style={s.assetName}>{asset.name}</Text>
                       <Text style={s.assetPrice}>
-                        {formatXof(asset.priceXof)} <Text style={s.currency}>FCFA</Text>
+                        {hasLivePrices && Number(asset.priceXof) > 0 ? <>{formatXof(asset.priceXof)} <Text style={s.currency}>FCFA</Text></> : '—'}
                       </Text>
                       <Text style={s.assetSymbol}>{asset.symbol} · {asset.network}</Text>
                     </Pressable>
@@ -984,7 +990,7 @@ export default function Home() {
                       <View style={s.tradeSummaryRow}>
                         <Text style={s.tradeSummaryLabel}>Taux appliqué (spread {liveQuote?.spreadPercent ?? 1.5}%)</Text>
                         <Text style={s.tradeSummaryValue}>
-                          {`1 ${selectedAsset.symbol} = ${formatXof(liveQuote?.indicativeRate || selectedAsset.priceXof)} XOF`}
+                          {liveQuote ? `1 ${selectedAsset.symbol} = ${formatXof(liveQuote.indicativeRate)} XOF` : 'Cours indisponible'}
                         </Text>
                       </View>
 
@@ -1064,8 +1070,8 @@ export default function Home() {
                     <View style={s.tradeCard}>
                       <View style={s.sectionHeader}>
                         <Text style={s.sectionTitle}>Actifs supportés</Text>
-                        <Text style={realOperations ? s.liveTagBadge : s.demoTag}>
-                          {realOperations ? t.modeTagLive : t.modeTagDemo}
+                        <Text style={hasLivePrices ? s.liveTagBadge : s.demoTag}>
+                          {hasLivePrices ? t.modeTagLive : 'INDISPONIBLE'}
                         </Text>
                       </View>
                       {marketAssets.map((a, idx) => (
@@ -1086,7 +1092,7 @@ export default function Home() {
                             <Text style={{ fontSize: 11, color: C.muted }}>{a.network}</Text>
                           </View>
                           <Text style={{ fontSize: 13, fontWeight: '800', color: C.ink }}>
-                            {formatXof(a.priceXof)} XOF
+                            {hasLivePrices && Number(a.priceXof) > 0 ? `${formatXof(a.priceXof)} XOF` : '—'}
                           </Text>
                         </Pressable>
                       ))}
@@ -1800,7 +1806,7 @@ export default function Home() {
                           </Text>
                         </View>
                         <Text style={{ fontSize: 13, fontWeight: '800', color: C.ink }}>
-                          {formatXof(asset.priceXof)} XOF
+                          {hasLivePrices && Number(asset.priceXof) > 0 ? `${formatXof(asset.priceXof)} XOF` : '—'}
                         </Text>
                       </Pressable>
                     );

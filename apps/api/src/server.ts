@@ -537,11 +537,10 @@ async function getLiveMarketSnapshot(): Promise<MarketSnapshot> {
     return cachedMarket;
   }
 
-  const fallbackPrices: Record<string, { priceXof: number; change24h?: number }> = {};
-  for (const a of ASSETS) fallbackPrices[a.symbol] = { priceXof: a.priceXof };
-
   if (isTest) {
-    return { prices: fallbackPrices, source: 'test-reference', updatedAt: new Date(now).toISOString(), fetchedAtMs: now };
+    const prices: Record<string, { priceXof: number; change24h?: number }> = {};
+    for (const a of ASSETS) prices[a.symbol] = { priceXof: a.priceXof };
+    return { prices, source: 'test-reference', updatedAt: new Date(now).toISOString(), fetchedAtMs: now };
   }
 
   try {
@@ -560,10 +559,9 @@ async function getLiveMarketSnapshot(): Promise<MarketSnapshot> {
             priceXof: Math.max(1, Math.round(entry.eur * EUR_TO_XOF_RATE)),
             change24h: typeof entry.eur_24h_change === 'number' ? Number(entry.eur_24h_change.toFixed(2)) : undefined,
           };
-        } else {
-          prices[a.symbol] = { priceXof: a.priceXof };
         }
       }
+      if (Object.keys(prices).length === 0) throw new Error('No live prices returned');
       cachedMarket = { prices, source: 'coingecko-live', updatedAt: new Date(now).toISOString(), fetchedAtMs: now };
       return cachedMarket;
     }
@@ -586,16 +584,15 @@ async function getLiveMarketSnapshot(): Promise<MarketSnapshot> {
             priceXof: Math.max(1, Math.round(eur.PRICE * EUR_TO_XOF_RATE)),
             change24h: typeof eur.CHANGEPCT24HOUR === 'number' ? Number(eur.CHANGEPCT24HOUR.toFixed(2)) : undefined,
           };
-        } else {
-          prices[a.symbol] = { priceXof: a.priceXof };
         }
       }
+      if (Object.keys(prices).length === 0) throw new Error('No live prices returned');
       cachedMarket = { prices, source: 'cryptocompare-live', updatedAt: new Date(now).toISOString(), fetchedAtMs: now };
       return cachedMarket;
     }
   } catch {}
 
-  return cachedMarket || { prices: fallbackPrices, source: 'fallback', updatedAt: new Date(now).toISOString(), fetchedAtMs: now };
+  return { prices: {}, source: 'unavailable', updatedAt: new Date(now).toISOString(), fetchedAtMs: now };
 }
 
 app.get(
@@ -604,7 +601,7 @@ app.get(
     const market = await getLiveMarketSnapshot();
     const items = ASSETS.map(a => ({
       ...a,
-      priceXof: market.prices[a.symbol]?.priceXof ?? a.priceXof,
+      priceXof: market.prices[a.symbol]?.priceXof ?? null,
       change24h: market.prices[a.symbol]?.change24h,
       enabled: realOpsEnabled,
     }));
@@ -1416,7 +1413,10 @@ app.post(
     if (!asset) return sendError(res, 400, 'Actif source indisponible');
 
     const market = await getLiveMarketSnapshot();
-    const livePriceXof = market.prices[asset.symbol]?.priceXof ?? asset.priceXof;
+    const livePriceXof = market.prices[asset.symbol]?.priceXof;
+    if (!market.source.includes('live') || !livePriceXof) {
+      return sendError(res, 503, 'Cours du marché temporairement indisponible. Réessayez dans un instant.');
+    }
     const method = PAYMENT_METHODS.find(m => m.id === paymentMethodId) || PAYMENT_METHODS[0];
     let quote;
     let inputUnits: string;
