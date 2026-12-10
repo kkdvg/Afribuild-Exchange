@@ -370,9 +370,9 @@ export function validateOrder(input: { kind: unknown; amount?: unknown; asset: u
   }
   if (
     input.kind === 'buy' &&
-    (typeof input.amount !== 'number' || !Number.isSafeInteger(input.amount) || input.amount < 1000 || input.amount > 5_000_000)
+    (typeof input.amount !== 'number' || !Number.isSafeInteger(input.amount) || input.amount < 500 || input.amount > 5_000_000)
   ) {
-    throw new Error('Montant invalide (1 000–5 000 000 XOF)');
+    throw new Error('Montant invalide (500–5 000 000 XOF)');
   }
   if (!ASSETS.some(a => a.symbol === input.asset)) {
     throw new Error('Actif source indisponible');

@@ -32,13 +32,17 @@ import { useI18n } from '../src/i18n';
 type Tab = 'home' | 'trade' | 'activity' | 'settings';
 
 function AssetVectorIcon({ asset, size = 18 }: { asset: Asset; size?: number }) {
-  return (
-    <Ionicons
-      name={(asset.iconName as keyof typeof Ionicons.glyphMap) || 'ellipse-outline'}
-      size={size}
-      color={asset.badgeColor}
-    />
-  );
+  const markStyle = { color: '#FFFFFF', fontSize: size * 0.68, fontWeight: '900' as const, lineHeight: size };
+  const logoStyle = { width: size, height: size, borderRadius: size / 2, backgroundColor: asset.badgeColor, alignItems: 'center' as const, justifyContent: 'center' as const, overflow: 'hidden' as const };
+
+  if (asset.symbol === 'SOL') {
+    return <View style={{ width: size, height: size, justifyContent: 'center', gap: size * 0.1 }}>{['#14F195', '#80ECFF', '#9945FF'].map((color, i) => <View key={i} style={{ height: size * 0.17, width: size * (0.72 - i * 0.04), alignSelf: i === 1 ? 'flex-end' : 'flex-start', borderRadius: size * 0.08, backgroundColor: color, transform: [{ skewX: '-25deg' }] }} />)}</View>;
+  }
+  if (asset.symbol === 'BNB') {
+    return <View style={{ width: size, height: size, alignItems: 'center', justifyContent: 'center' }}><View style={{ width: size * .42, height: size * .42, borderWidth: size * .12, borderColor: asset.badgeColor, transform: [{ rotate: '45deg' }] }} /><View style={{ position: 'absolute', width: size * .2, height: size * .2, backgroundColor: asset.badgeColor, transform: [{ rotate: '45deg' }] }} /></View>;
+  }
+  const mark = asset.symbol === 'USDT' ? '₮' : asset.symbol === 'USDC' ? '$' : asset.symbol === 'TON' ? 'T' : asset.symbol === 'TRX' ? '△' : asset.symbol === 'XRP' ? 'X' : 'Ð';
+  return <View style={logoStyle}><Text style={markStyle}>{mark}</Text></View>;
 }
 
 function getStatusBadgeStyle(status: string): { bg: string; fg: string; label: string } {
@@ -190,7 +194,7 @@ export default function Home() {
     if (!hasLivePrices || !priceSource.includes('live')) return null;
     try {
       if (kind === 'buy') {
-        return amountNumber >= 1000
+        return amountNumber >= 500
           ? createQuote('buy', amountNumber, selectedAsset, paymentMethod.feePercent, activeMode, selectedAsset.priceXof)
           : null;
       }
@@ -211,7 +215,7 @@ export default function Home() {
   const disabledReason = useMemo(() => {
     if (!liveQuote) {
       return kind === 'buy'
-        ? 'Indiquez un montant minimum de 1 000 XOF.'
+        ? 'Indiquez un montant minimum de 500 XOF.'
         : 'Indiquez un montant crypto valide supérieur à 0.';
     }
     if (kind === 'buy') {
@@ -809,7 +813,7 @@ export default function Home() {
 
                       {kind === 'buy' && (
                         <View style={s.quickAmounts}>
-                          {[10000, 25000, 50000, 100000].map(v => (
+                          {[500, 10000, 25000, 50000, 100000].map(v => (
                             <Pressable
                               key={v}
                               onPress={() => {
