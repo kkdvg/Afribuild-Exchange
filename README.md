@@ -14,7 +14,7 @@ Interfaces partagées : **Site Web (Netlify)**, **Telegram Mini App (Vercel)** e
 - `apps/app` — Application Expo Router multiplateforme (Web, Android, iOS, Telegram Mini App), bilingue FR/EN.
 - `apps/api` — API Backend Express : authentification mot de passe + OTP + TOTP MFA, sessions courtes (15 min) avec refresh token, idempotence, webhooks HMAC horodatés, audit logs et double-entrée comptable.
 - `apps/api/migrations` — Schéma relationnel PostgreSQL (utilisateurs, rôles internes, ordres, devis, ledger, rapprochements).
-- `packages/core` — Logique métier commune : calculs en `bigint`, frais par méthode de paiement, validation d’adresses avec somme de contrôle (USDT/TRON, USDC/SOL, SOL, TON, BNB, TRX, XRP, DOGE).
+- `packages/core` — Logique métier commune : calculs en `bigint`, frais par méthode de paiement, validation des adresses et réseaux (USDT/TRON, BEP20, TON et Solana ; GRAM/TON ; USDC/SOL, SOL, BNB, TRX, XRP, DOGE).
 
 ---
 
@@ -31,6 +31,7 @@ Interfaces partagées : **Site Web (Netlify)**, **Telegram Mini App (Vercel)** e
    - `CORS_ORIGIN` : origines exactes séparées par des virgules (ex: `https://votre-site.netlify.app,https://votre-miniapp.vercel.app`)
    - `JWT_SECRET`, `OTP_SECRET`, `IP_HASH_SECRET` (chacun >= 32 caractères aléatoires)
    - `MFA_ENCRYPTION_KEY` (64 caractères hexadécimaux = 32 octets)
+   - `KYC_DOCUMENT_ENCRYPTION_KEY` (64 caractères hexadécimaux = clé dédiée aux justificatifs d’identité)
    - `OTP_PROVIDER_URL` et `OTP_PROVIDER_TOKEN` (obligatoires en production pour envoyer les codes OTP d’inscription/connexion)
    - `TELEGRAM_BOT_TOKEN` (pour la Mini App Telegram)
    - `REAL_OPERATIONS_ENABLED=false` (laisser `false` tant que les partenaires liquidité/Mobile Money ne sont pas branchés)

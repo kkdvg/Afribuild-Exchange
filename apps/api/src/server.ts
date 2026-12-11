@@ -254,6 +254,46 @@ function decryptMfaSecret(value: string) {
   return Buffer.concat([decipher.update(Buffer.from(dataHex, 'hex')), decipher.final()]).toString('utf8');
 }
 
+function kycDocumentEncryptionKey(): Buffer | null {
+  const configured = process.env.KYC_DOCUMENT_ENCRYPTION_KEY || '';
+  if (/^[a-fA-F0-9]{64}$/.test(configured)) return Buffer.from(configured, 'hex');
+  return null;
+}
+
+function encryptKycDocument(data: Buffer) {
+  const key = kycDocumentEncryptionKey();
+  if (!key) throw new Error('KYC document encryption is not configured');
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  const ciphertext = Buffer.concat([cipher.update(data), cipher.final()]);
+  return { ciphertext, iv, authTag: cipher.getAuthTag() };
+}
+
+function decryptKycDocument(ciphertext: Buffer, iv: Buffer, authTag: Buffer) {
+  const key = kycDocumentEncryptionKey();
+  if (!key) throw new Error('KYC document encryption is not configured');
+  const decipher = createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAuthTag(authTag);
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+}
+
+function encryptKycPrivateData(value: string) {
+  const key = kycDocumentEncryptionKey();
+  if (!key) throw new Error('KYC private data encryption is not configured');
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  const ciphertext = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);
+  return { ciphertext, iv, authTag: cipher.getAuthTag() };
+}
+
+function decryptKycPrivateData(ciphertext: Buffer, iv: Buffer, authTag: Buffer) {
+  const key = kycDocumentEncryptionKey();
+  if (!key) throw new Error('KYC private data encryption is not configured');
+  const decipher = createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAuthTag(authTag);
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+}
+
 function verifyTotp(secret: string, code: string, now = Date.now()) {
   if (!/^\d{6}$/.test(code)) return false;
   const key = base32Decode(secret);
@@ -430,6 +470,19 @@ function checkAddress(address: unknown, network: unknown) {
   return validateCryptoAddress(asText(address, 160), asText(network, 40)).valid;
 }
 
+function findAssetForNetwork(symbol: unknown, network?: unknown) {
+  const assetSymbol = asText(symbol, 12).toUpperCase();
+  const candidates = ASSETS.filter(asset => asset.symbol === assetSymbol);
+  const requestedNetwork = asText(network, 40).toLowerCase();
+  return requestedNetwork
+    ? candidates.find(asset => asset.network.toLowerCase() === requestedNetwork)
+    : candidates[0];
+}
+
+function assetNetworkId(network: string): string {
+  return network === 'BEP20' ? 'bsc' : network === 'TRON' ? 'tron' : network.toLowerCase();
+}
+
 async function dispatchOtpChallenge(destination: string, purpose: 'login' | 'register' | 'recovery') {
   const email = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(destination);
   const otpUrl = process.env.OTP_PROVIDER_URL;
@@ -523,7 +576,7 @@ app.get(
 );
 
 type MarketSnapshot = {
-  prices: Record<string, { priceXof: number; change24h?: number }>;
+  prices: Record<string, { priceXof: number; priceUsd?: number; change24h?: number }>;
   source: string;
   updatedAt: string;
   fetchedAtMs: number;
@@ -538,25 +591,26 @@ async function getLiveMarketSnapshot(): Promise<MarketSnapshot> {
   }
 
   if (isTest) {
-    const prices: Record<string, { priceXof: number; change24h?: number }> = {};
+    const prices: Record<string, { priceXof: number; priceUsd?: number; change24h?: number }> = {};
     for (const a of ASSETS) prices[a.symbol] = { priceXof: a.priceXof };
     return { prices, source: 'test-reference', updatedAt: new Date(now).toISOString(), fetchedAtMs: now };
   }
 
   try {
-    const ids = ASSETS.map(a => a.coingeckoId).join(',');
+    const ids = [...new Set(ASSETS.map(a => a.coingeckoId))].join(',');
     const res = await fetch(
-      `https://api.coingecko.com/api/v3/simple/price?ids=${encodeURIComponent(ids)}&vs_currencies=eur&include_24hr_change=true`,
+      `https://api.coingecko.com/api/v3/simple/price?ids=${encodeURIComponent(ids)}&vs_currencies=eur%2Cusd&include_24hr_change=true`,
       { signal: AbortSignal.timeout(5000) }
     );
     if (res.ok) {
-      const data = (await res.json()) as Record<string, { eur?: number; eur_24h_change?: number }>;
-      const prices: Record<string, { priceXof: number; change24h?: number }> = {};
+      const data = (await res.json()) as Record<string, { eur?: number; usd?: number; eur_24h_change?: number }>;
+      const prices: Record<string, { priceXof: number; priceUsd?: number; change24h?: number }> = {};
       for (const a of ASSETS) {
         const entry = data[a.coingeckoId];
         if (entry && typeof entry.eur === 'number' && entry.eur > 0) {
           prices[a.symbol] = {
             priceXof: Math.max(1, Math.round(entry.eur * EUR_TO_XOF_RATE)),
+            priceUsd: typeof entry.usd === 'number' && entry.usd > 0 ? entry.usd : undefined,
             change24h: typeof entry.eur_24h_change === 'number' ? Number(entry.eur_24h_change.toFixed(2)) : undefined,
           };
         }
@@ -568,20 +622,21 @@ async function getLiveMarketSnapshot(): Promise<MarketSnapshot> {
   } catch {}
 
   try {
-    const fsyms = ASSETS.map(a => a.symbol).join(',');
+    const fsyms = [...new Set(ASSETS.map(a => a.symbol))].join(',');
     const res = await fetch(
-      `https://min-api.cryptocompare.com/data/pricemultifull?fsyms=${encodeURIComponent(fsyms)}&tsyms=EUR`,
+      `https://min-api.cryptocompare.com/data/pricemultifull?fsyms=${encodeURIComponent(fsyms)}&tsyms=EUR%2CUSD`,
       { signal: AbortSignal.timeout(5000) }
     );
     if (res.ok) {
-      const json = (await res.json()) as { RAW?: Record<string, { EUR?: { PRICE?: number; CHANGEPCT24HOUR?: number } }> };
+      const json = (await res.json()) as { RAW?: Record<string, { EUR?: { PRICE?: number; CHANGEPCT24HOUR?: number }; USD?: { PRICE?: number } }> };
       const raw = json.RAW || {};
-      const prices: Record<string, { priceXof: number; change24h?: number }> = {};
+      const prices: Record<string, { priceXof: number; priceUsd?: number; change24h?: number }> = {};
       for (const a of ASSETS) {
         const eur = raw[a.symbol]?.EUR;
         if (eur && typeof eur.PRICE === 'number' && eur.PRICE > 0) {
           prices[a.symbol] = {
             priceXof: Math.max(1, Math.round(eur.PRICE * EUR_TO_XOF_RATE)),
+            priceUsd: typeof raw[a.symbol]?.USD?.PRICE === 'number' && raw[a.symbol]!.USD!.PRICE! > 0 ? raw[a.symbol]!.USD!.PRICE : undefined,
             change24h: typeof eur.CHANGEPCT24HOUR === 'number' ? Number(eur.CHANGEPCT24HOUR.toFixed(2)) : undefined,
           };
         }
@@ -595,7 +650,7 @@ async function getLiveMarketSnapshot(): Promise<MarketSnapshot> {
   // Binance public market data fallback. Prices are read in USDT then converted
   // to EUR through the EURUSDT spot pair before applying the fixed XOF rate.
   try {
-    const symbols = ['EURUSDT', 'USDCUSDT', 'SOLUSDT', 'TONUSDT', 'BNBUSDT', 'TRXUSDT', 'XRPUSDT', 'DOGEUSDT'];
+    const symbols = ['EURUSDT', 'USDCUSDT', 'SOLUSDT', 'GRAMUSDT', 'BNBUSDT', 'TRXUSDT', 'XRPUSDT', 'DOGEUSDT'];
     const res = await fetch(
       `https://data-api.binance.vision/api/v3/ticker/price?symbols=${encodeURIComponent(JSON.stringify(symbols))}`,
       { signal: AbortSignal.timeout(5000) }
@@ -605,15 +660,15 @@ async function getLiveMarketSnapshot(): Promise<MarketSnapshot> {
       const values = new Map(rows.map(row => [row.symbol, Number(row.price)]));
       const eurUsdt = values.get('EURUSDT');
       if (eurUsdt && eurUsdt > 0) {
-        const prices: Record<string, { priceXof: number }> = {};
+        const prices: Record<string, { priceXof: number; priceUsd?: number }> = {};
         const pairs: Record<string, string> = {
-          USDT: '', USDC: 'USDCUSDT', SOL: 'SOLUSDT', TON: 'TONUSDT',
+          USDT: '', USDC: 'USDCUSDT', SOL: 'SOLUSDT', GRAM: 'GRAMUSDT',
           BNB: 'BNBUSDT', TRX: 'TRXUSDT', XRP: 'XRPUSDT', DOGE: 'DOGEUSDT',
         };
         for (const [symbol, pair] of Object.entries(pairs)) {
           const usdtPrice = pair ? values.get(pair) : 1;
           if (usdtPrice && usdtPrice > 0) {
-            prices[symbol] = { priceXof: Math.max(1, Math.round((usdtPrice / eurUsdt) * EUR_TO_XOF_RATE)) };
+            prices[symbol] = { priceXof: Math.max(1, Math.round((usdtPrice / eurUsdt) * EUR_TO_XOF_RATE)), priceUsd: usdtPrice };
           }
         }
         if (Object.keys(prices).length) {
@@ -637,6 +692,7 @@ app.get(
     const items = ASSETS.map(a => ({
       ...a,
       priceXof: market.prices[a.symbol]?.priceXof ?? null,
+      priceUsd: market.prices[a.symbol]?.priceUsd ?? null,
       change24h: market.prices[a.symbol]?.change24h,
       enabled: realOpsEnabled,
     }));
@@ -1299,13 +1355,13 @@ app.post(
   '/v1/merchant/quotes',
   apiKeyAuth('quotes:write'),
   asyncRoute(async (req, res) => {
-    const { kind, amount, asset: symbol } = req.body || {};
+    const { kind, amount, asset: symbol, network } = req.body || {};
     try {
       validateOrder({ kind, amount, asset: symbol });
     } catch (e) {
       return sendError(res, 400, e instanceof Error ? e.message : 'Demande invalide');
     }
-    const asset = ASSETS.find(a => a.symbol === symbol)!;
+    const asset = findAssetForNetwork(symbol, network)!;
     res.json({
       ...createQuote(kind as OrderKind, amount, asset),
       mode: 'demo',
@@ -1440,11 +1496,11 @@ app.post(
   '/v1/quotes',
   optionalAuth,
   asyncRoute(async (req, res) => {
-    const { kind, amount, cryptoAmount, asset: symbol, paymentMethod: paymentMethodId } = req.body || {};
+    const { kind, amount, cryptoAmount, asset: symbol, network, paymentMethod: paymentMethodId } = req.body || {};
     if (!['buy', 'sell'].includes(String(kind))) {
       return sendError(res, 400, 'Type d’opération invalide (seuls Achat et Vente sont supportés)');
     }
-    const asset = ASSETS.find(a => a.symbol === symbol);
+    const asset = findAssetForNetwork(symbol, network);
     if (!asset) return sendError(res, 400, 'Actif source indisponible');
 
     const market = await getLiveMarketSnapshot();
@@ -1479,7 +1535,7 @@ app.post(
 
     if (!pool) {
       const id = randomUUID();
-      const stored = { id, userId: req.user?.id || null, ...quote, inputUnits, priceSource: market.source, country: 'TG' };
+      const stored = { id, userId: req.user?.id || null, ...quote, inputUnits, network: asset.network, priceSource: market.source, country: 'TG' };
       memoryQuotes.set(id, stored);
       return res.json({
         ...stored,
@@ -1488,7 +1544,10 @@ app.post(
       });
     }
 
-    const enabled = await query<{ id: string }>('SELECT id FROM assets WHERE symbol=$1 AND enabled=true LIMIT 1', [symbol]);
+    const enabled = await query<{ id: string }>(
+      'SELECT id FROM assets WHERE symbol=$1 AND network_id=$2 AND enabled=true LIMIT 1',
+      [symbol, assetNetworkId(asset.network)]
+    );
     const country = asText(req.body?.country || 'TG', 2).toUpperCase();
     const countryRow = await query<{ enabled: boolean; legal_reviewed: boolean }>(
       'SELECT enabled,legal_reviewed FROM country_configs WHERE country=$1',
@@ -1498,13 +1557,14 @@ app.post(
       realOpsEnabled && !!enabled.rowCount && !!countryRow.rows[0]?.enabled && !!countryRow.rows[0]?.legal_reviewed;
     const id = randomUUID();
     const row = await query(
-      'INSERT INTO quotes(id,user_id,kind,country,source_asset,target_asset,fiat_amount,rate,fee,estimated_crypto,mode,input_amount,estimated_fiat,expires_at) VALUES($1,$2,$3,$4,$5,NULL,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *',
+      'INSERT INTO quotes(id,user_id,kind,country,source_asset,source_network,target_asset,fiat_amount,rate,fee,estimated_crypto,mode,input_amount,estimated_fiat,expires_at) VALUES($1,$2,$3,$4,$5,$6,NULL,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING *',
       [
         id,
         req.user?.id || null,
         kind,
         country,
         symbol,
+        asset.network,
         fiatAmount,
         quote.indicativeRate.toFixed(18),
         quote.feeFiat,
@@ -1519,6 +1579,7 @@ app.post(
       ...row.rows[0],
       feePercent: quote.feePercent,
       spreadPercent: quote.spreadPercent,
+      network: asset.network,
       priceSource: market.source,
       realOperations: activeForReal,
     });
@@ -1539,8 +1600,10 @@ app.post(
       paymentMethod,
       payoutPhone,
       payoutName,
+      network,
     } = req.body || {};
     const symbol = asText(req.body?.asset, 12).toUpperCase();
+    const orderAsset = findAssetForNetwork(symbol, network);
     const amount = kind === 'buy' ? req.body?.amount : 0;
     const cryptoAmount = asText(req.body?.cryptoAmount, 80);
     const cleanMemo = asText(receiveMemo, 120) || null;
@@ -1551,12 +1614,12 @@ app.post(
       } catch (e) {
         return sendError(res, 400, e instanceof Error ? e.message : 'Montant invalide');
       }
-      const outputAsset = ASSETS.find(a => a.symbol === symbol);
+      const outputAsset = orderAsset;
       if (!outputAsset || !checkAddress(address, outputAsset.network)) {
         return sendError(res, 400, 'Adresse de réception invalide ou réseau incompatible');
       }
     } else if (kind === 'sell') {
-      const source = ASSETS.find(a => a.symbol === symbol);
+      const source = orderAsset;
       const units = source ? parseUnits(cryptoAmount, source.decimals) : null;
       if (!source || !units || units <= 0n) return sendError(res, 400, 'Montant ou actif crypto invalide');
     } else {
@@ -1567,15 +1630,24 @@ app.post(
     if (requestedMode === 'live' && !realOpsEnabled) {
       return sendError(res, 403, 'Les opérations réelles ne sont pas activées sur cet environnement');
     }
+    if (realOpsEnabled) {
+      const kyc = await query<{ status: string }>(
+        "SELECT status FROM kyc_cases WHERE user_id=$1 AND status='VERIFIED' AND (expires_at IS NULL OR expires_at>now()) ORDER BY reviewed_at DESC NULLS LAST LIMIT 1",
+        [req.user!.id]
+      );
+      if (!kyc.rowCount) return sendError(res, 403, 'Vérification d’identité requise avant toute opération réelle', { kycRequired: true });
+    }
 
     const key = asText(req.header('Idempotency-Key'), 200);
     if (!key) return sendError(res, 400, 'Idempotency-Key obligatoire');
     const requestHash = sha(
-      JSON.stringify({ kind, amount, cryptoAmount, symbol, quoteId, address: asText(address, 160), cleanMemo })
+      JSON.stringify({ kind, amount, cryptoAmount, symbol, network: orderAsset?.network, quoteId, address: asText(address, 160), cleanMemo })
     );
 
-    const configuredDeposit = realOpsEnabled
-      ? asText(process.env[`DEPOSIT_ADDRESS_${symbol}`], 160) || null
+    const networkSuffix = orderAsset?.network === 'BEP20' ? 'BEP20' : orderAsset?.network.toUpperCase();
+    const configuredDeposit = realOpsEnabled && orderAsset
+      ? asText(process.env[`DEPOSIT_ADDRESS_${symbol}_${networkSuffix}`], 160) ||
+        (orderAsset.network === 'TRON' ? asText(process.env[`DEPOSIT_ADDRESS_${symbol}`], 160) : null) || null
       : null;
 
     const method = PAYMENT_METHODS.find(m => m.id === paymentMethod) || PAYMENT_METHODS[0];
@@ -1605,6 +1677,9 @@ app.post(
       }
       const id = `ord_${randomUUID()}`;
       const quoteObj = quoteId ? memoryQuotes.get(quoteId) : null;
+      if (quoteObj && quoteObj.network !== orderAsset?.network) {
+        return sendError(res, 409, 'Le réseau du devis ne correspond pas au réseau choisi');
+      }
       const order = {
         id,
         kind,
@@ -1614,6 +1689,7 @@ app.post(
         cryptoAmount,
         crypto_amount: quoteObj?.estimatedAssetUnits || cryptoAmount,
         crypto_asset: symbol,
+        crypto_network: orderAsset?.network,
         asset: symbol,
         paymentMethod: method.id,
         payoutPhone: payoutPhone || null,
@@ -1649,17 +1725,17 @@ app.post(
       const units =
         kind === 'buy'
           ? String(amount)
-          : parseUnits(cryptoAmount, ASSETS.find(a => a.symbol === symbol)!.decimals)!.toString();
+          : parseUnits(cryptoAmount, orderAsset!.decimals)!.toString();
       const q = await client.query(
-        'SELECT * FROM quotes WHERE id=$1 AND (user_id=$2 OR user_id IS NULL) AND kind=$3 AND source_asset=$4 AND input_amount=$5 AND expires_at>now()',
-        [quoteId, req.user!.id, kind, symbol, units]
+        'SELECT * FROM quotes WHERE id=$1 AND (user_id=$2 OR user_id IS NULL) AND kind=$3 AND source_asset=$4 AND source_network=$5 AND input_amount=$6 AND expires_at>now()',
+        [quoteId, req.user!.id, kind, symbol, orderAsset!.network, units]
       );
       if (!q.rowCount) throw new Error('Devis absent ou expiré');
       const quote = q.rows[0];
       const fiatAmount = String(quote.fiat_amount);
       const sourceUnits = kind === 'buy' ? null : units;
       const created = await client.query(
-        'INSERT INTO orders(id,user_id,quote_id,kind,country,channel,status,mode,fiat_amount,crypto_asset,crypto_amount,source_crypto_amount,target_asset,receive_address,receive_memo,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NULL,$13,$14,$15) RETURNING *',
+        'INSERT INTO orders(id,user_id,quote_id,kind,country,channel,status,mode,fiat_amount,crypto_asset,crypto_network,crypto_amount,source_crypto_amount,target_asset,receive_address,receive_memo,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,NULL,$14,$15,$16) RETURNING *',
         [
           id,
           req.user!.id,
@@ -1671,6 +1747,7 @@ app.post(
           effectiveMode,
           fiatAmount,
           symbol,
+          orderAsset!.network,
           quote.estimated_crypto,
           sourceUnits,
           asText(address, 160) || null,
@@ -1685,7 +1762,7 @@ app.post(
           id,
           initialStatus,
           req.user!.id,
-          JSON.stringify({ mode: effectiveMode, paymentMethod: method.id, payoutPhone }),
+          JSON.stringify({ mode: effectiveMode, paymentMethod: method.id, payoutPhone, network: orderAsset!.network }),
         ]
       );
       const resultOrder = {
@@ -1717,7 +1794,7 @@ app.get(
     }
     const limit = Math.max(1, Math.min(100, Number(req.query.limit) || 20));
     const r = await query(
-      'SELECT id,kind,status,mode,fiat_currency,fiat_amount,crypto_asset,target_asset,crypto_amount,receive_address,receive_memo,created_at,updated_at FROM orders WHERE user_id=$1 ORDER BY created_at DESC LIMIT $2',
+      'SELECT id,kind,status,mode,fiat_currency,fiat_amount,crypto_asset,crypto_network,target_asset,crypto_amount,receive_address,receive_memo,created_at,updated_at FROM orders WHERE user_id=$1 ORDER BY created_at DESC LIMIT $2',
       [req.user!.id, limit]
     );
     res.json({ items: r.rows, nextCursor: null });
@@ -1769,7 +1846,7 @@ app.get(
   asyncRoute(async (req, res) => {
     if (!pool) return sendError(res, 404, 'Reçu introuvable');
     const order = await query(
-      'SELECT o.id,o.kind,o.status,o.country,o.fiat_amount,o.fiat_currency,o.crypto_asset,o.crypto_amount,o.created_at,q.rate,q.fee FROM orders o LEFT JOIN quotes q ON q.id=o.quote_id WHERE o.id=$1 AND o.user_id=$2',
+      'SELECT o.id,o.kind,o.status,o.country,o.fiat_amount,o.fiat_currency,o.crypto_asset,o.crypto_network,o.crypto_amount,o.created_at,q.rate,q.fee FROM orders o LEFT JOIN quotes q ON q.id=o.quote_id WHERE o.id=$1 AND o.user_id=$2',
       [req.params.id, req.user!.id]
     );
     if (!order.rowCount) return sendError(res, 404, 'Ordre introuvable');
@@ -1801,7 +1878,12 @@ app.get(
   asyncRoute(async (req, res) => {
     if (!pool) return res.json({ status: 'NOT_CONFIGURED', level: 0 });
     const r = await query(
-      'SELECT id,country,level,status,decision_reason,expires_at,created_at,reviewed_at FROM kyc_cases WHERE user_id=$1 ORDER BY created_at DESC',
+      `SELECT k.id,k.country,k.level,
+        CASE WHEN k.status='VERIFIED' AND k.expires_at IS NOT NULL AND k.expires_at<=now() THEN 'EXPIRED' ELSE k.status END AS status,
+        k.document_type,k.decision_reason,
+        k.expires_at,k.created_at,k.reviewed_at,
+        (SELECT count(*)::int FROM kyc_documents d WHERE d.case_id=k.id) AS documents_count
+       FROM kyc_cases k WHERE k.user_id=$1 ORDER BY k.created_at DESC`,
       [req.user!.id]
     );
     res.json({ cases: r.rows });
@@ -1813,18 +1895,114 @@ app.post(
   auth,
   asyncRoute(async (req, res) => {
     if (!pool) return sendError(res, 503, 'Stockage KYC non configuré');
+    if (!kycDocumentEncryptionKey()) return sendError(res, 503, 'Stockage chiffré des justificatifs KYC non configuré');
     const country = asText(req.body?.country || req.user?.country || 'TG', 2).toUpperCase();
-    const id = randomUUID();
-    await query("INSERT INTO kyc_cases(id,user_id,country,level,status) VALUES($1,$2,$3,1,'PENDING')", [
-      id,
-      req.user!.id,
-      country,
-    ]);
-    await query(
-      "INSERT INTO audit_logs(id,actor_id,action,resource_type,resource_id,correlation_id) VALUES($1,$2,'KYC_SUBMITTED','kyc_case',$3,$4)",
-      [randomUUID(), req.user!.id, id, req.correlationId]
+    const legalName = asText(req.body?.legalName, 120);
+    const dateOfBirth = asText(req.body?.dateOfBirth, 10);
+    const documentType = asText(req.body?.documentType, 30);
+    const consent = req.body?.consent === true;
+    const dob = /^\d{4}-\d{2}-\d{2}$/.test(dateOfBirth) ? new Date(`${dateOfBirth}T00:00:00.000Z`) : null;
+    if (!/^[A-Z]{2}$/.test(country) || !legalName || !dob || Number.isNaN(dob.getTime()) || dob.toISOString().slice(0, 10) !== dateOfBirth) {
+      return sendError(res, 400, 'Nom légal, pays et date de naissance valides requis');
+    }
+    if (!['NATIONAL_ID', 'PASSPORT', 'DRIVER_LICENSE'].includes(documentType)) {
+      return sendError(res, 400, 'Type de pièce d’identité invalide');
+    }
+    if (!consent) return sendError(res, 400, 'Votre consentement au traitement KYC est requis');
+    const privateData = encryptKycPrivateData(JSON.stringify({ legalName, dateOfBirth }));
+    const active = await query<{ id: string; status: string }>(
+      "SELECT id,status FROM kyc_cases WHERE user_id=$1 AND (status IN ('PENDING','IN_REVIEW') OR (status='VERIFIED' AND (expires_at IS NULL OR expires_at>now()))) ORDER BY created_at DESC LIMIT 1",
+      [req.user!.id]
     );
-    res.status(202).json({ id, status: 'PENDING', message: 'En attente de vérification par un prestataire configuré' });
+    if (active.rowCount) return res.status(409).json({ id: active.rows[0].id, status: active.rows[0].status, error: 'Un dossier KYC est déjà en cours ou validé' });
+    const draft = await query<{ id: string }>("SELECT id FROM kyc_cases WHERE user_id=$1 AND status='DRAFT' ORDER BY created_at DESC LIMIT 1", [req.user!.id]);
+    const id = draft.rows[0]?.id || randomUUID();
+    if (draft.rowCount) {
+      await query(
+        'UPDATE kyc_cases SET country=$2,private_data_ciphertext=$3,private_data_iv=$4,private_data_auth_tag=$5,document_type=$6,consent_version=$7,consented_at=now() WHERE id=$1',
+        [id, country, privateData.ciphertext, privateData.iv, privateData.authTag, documentType, 'kyc-consent-v1']
+      );
+    } else {
+      await query(
+        "INSERT INTO kyc_cases(id,user_id,country,level,status,private_data_ciphertext,private_data_iv,private_data_auth_tag,document_type,consent_version,consented_at) VALUES($1,$2,$3,1,'DRAFT',$4,$5,$6,$7,$8,$9,now())",
+        [id, req.user!.id, country, privateData.ciphertext, privateData.iv, privateData.authTag, documentType, 'kyc-consent-v1']
+      );
+    }
+    await query(
+      "INSERT INTO audit_logs(id,actor_id,action,resource_type,resource_id,new_value,correlation_id) VALUES($1,$2,'KYC_DRAFT_SAVED','kyc_case',$3,$4,$5)",
+      [randomUUID(), req.user!.id, id, JSON.stringify({ country, documentType, consentVersion: 'kyc-consent-v1' }), req.correlationId]
+    );
+    res.status(201).json({ id, status: 'DRAFT', requiredDocuments: documentType === 'PASSPORT' ? ['ID_FRONT', 'SELFIE'] : ['ID_FRONT', 'ID_BACK', 'SELFIE'] });
+  })
+);
+
+app.post(
+  '/v1/kyc/:id/documents/:documentType',
+  auth,
+  express.json({ type: 'application/vnd.afribuild.kyc', limit: '6mb' }),
+  asyncRoute(async (req, res) => {
+    if (!pool) return sendError(res, 503, 'Stockage KYC non configuré');
+    if (!kycDocumentEncryptionKey()) return sendError(res, 503, 'Clé de chiffrement KYC non configurée');
+    const documentType = asText(req.params.documentType, 20);
+    if (!['ID_FRONT', 'ID_BACK', 'SELFIE'].includes(documentType)) return sendError(res, 400, 'Type de justificatif invalide');
+    const mimeType = asText(req.body?.mimeType, 40);
+    const base64 = typeof req.body?.base64 === 'string' ? req.body.base64 : '';
+    if (!['image/jpeg', 'image/png'].includes(mimeType) || !base64 || base64.length > 5_600_000 || !/^[A-Za-z0-9+/]+={0,2}$/.test(base64)) {
+      return sendError(res, 400, 'Image JPEG ou PNG requise (4 Mo maximum)');
+    }
+    const data = Buffer.from(base64, 'base64');
+    const validMagic = mimeType === 'image/jpeg'
+      ? data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff
+      : data.length >= 8 && data.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+    if (!validMagic || data.length > 4 * 1024 * 1024) return sendError(res, 400, 'Image invalide ou supérieure à 4 Mo');
+    const kycCase = await query<{ id: string }>("SELECT id FROM kyc_cases WHERE id=$1 AND user_id=$2 AND status='DRAFT'", [req.params.id, req.user!.id]);
+    if (!kycCase.rowCount) return sendError(res, 404, 'Dossier KYC modifiable introuvable');
+    const encrypted = encryptKycDocument(data);
+    const digest = createHash('sha256').update(data).digest('hex');
+    await query(
+      `INSERT INTO kyc_documents(id,case_id,document_type,mime_type,ciphertext,iv,auth_tag,content_sha256)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+       ON CONFLICT(case_id,document_type) DO UPDATE SET mime_type=EXCLUDED.mime_type,ciphertext=EXCLUDED.ciphertext,
+         iv=EXCLUDED.iv,auth_tag=EXCLUDED.auth_tag,content_sha256=EXCLUDED.content_sha256,created_at=now()`,
+      [randomUUID(), req.params.id, documentType, mimeType, encrypted.ciphertext, encrypted.iv, encrypted.authTag, digest]
+    );
+    await query(
+      "INSERT INTO audit_logs(id,actor_id,action,resource_type,resource_id,new_value,correlation_id) VALUES($1,$2,'KYC_DOCUMENT_UPLOADED','kyc_case',$3,$4,$5)",
+      [randomUUID(), req.user!.id, req.params.id, JSON.stringify({ documentType, mimeType, bytes: data.length, sha256: digest }), req.correlationId]
+    );
+    res.status(201).json({ documentType, uploaded: true });
+  })
+);
+
+app.post(
+  '/v1/kyc/:id/submit',
+  auth,
+  asyncRoute(async (req, res) => {
+    if (!pool) return sendError(res, 503, 'Stockage KYC non configuré');
+    const draft = await query<{ document_type: string }>(
+      "SELECT document_type FROM kyc_cases WHERE id=$1 AND user_id=$2 AND status='DRAFT'",
+      [req.params.id, req.user!.id]
+    );
+    if (!draft.rowCount) return sendError(res, 404, 'Dossier KYC modifiable introuvable');
+    const documents = await query<{ document_type: string }>(
+      'SELECT document_type FROM kyc_documents WHERE case_id=$1',
+      [req.params.id]
+    );
+    const submitted = new Set(documents.rows.map(d => d.document_type));
+    const requiredDocuments = draft.rows[0].document_type === 'PASSPORT' ? ['ID_FRONT', 'SELFIE'] : ['ID_FRONT', 'ID_BACK', 'SELFIE'];
+    if (!requiredDocuments.every(kind => submitted.has(kind))) {
+      return sendError(res, 400, draft.rows[0].document_type === 'PASSPORT' ? 'Ajoutez la page d’identité du passeport et le selfie' : 'Ajoutez le recto, le verso et le selfie avant de soumettre le dossier');
+    }
+    const updated = await query(
+      "UPDATE kyc_cases SET status='PENDING' WHERE id=$1 AND user_id=$2 AND status='DRAFT' RETURNING id",
+      [req.params.id, req.user!.id]
+    );
+    if (!updated.rowCount) return sendError(res, 404, 'Dossier KYC modifiable introuvable');
+    await query(
+      "INSERT INTO audit_logs(id,actor_id,action,resource_type,resource_id,new_value,correlation_id) VALUES($1,$2,'KYC_SUBMITTED','kyc_case',$3,$4,$5)",
+      [randomUUID(), req.user!.id, req.params.id, JSON.stringify({ requiredDocuments }), req.correlationId]
+    );
+    res.status(202).json({ id: req.params.id, status: 'PENDING', message: 'Dossier transmis pour vérification manuelle' });
   })
 );
 
@@ -2078,11 +2256,66 @@ app.get(
   asyncRoute(async (req, res) => {
     if (!pool) return sendError(res, 503, 'Base de données requise');
     const { limit, offset } = getPagination(req);
-    const r = await query(
-      "SELECT id,user_id,country,level,status,created_at FROM kyc_cases WHERE status IN ('PENDING','IN_REVIEW') ORDER BY created_at DESC LIMIT $1 OFFSET $2",
+    const r = await query<{ id: string; user_id: string; country: string; level: number; status: string; document_type: string; created_at: Date; private_data_ciphertext: Buffer; private_data_iv: Buffer; private_data_auth_tag: Buffer; documents_count: number }>(
+      `SELECT k.id,k.user_id,k.country,k.level,k.status,k.document_type,k.created_at,
+        k.private_data_ciphertext,k.private_data_iv,k.private_data_auth_tag,
+        (SELECT count(*)::int FROM kyc_documents d WHERE d.case_id=k.id) AS documents_count
+       FROM kyc_cases k WHERE k.status IN ('PENDING','IN_REVIEW') ORDER BY k.created_at DESC LIMIT $1 OFFSET $2`,
       [limit, offset]
     );
-    res.json({ items: r.rows, limit, offset });
+    try {
+      const items = r.rows.map(row => {
+        const identity = JSON.parse(decryptKycPrivateData(row.private_data_ciphertext, row.private_data_iv, row.private_data_auth_tag)) as { legalName: string; dateOfBirth: string };
+        return {
+          id: row.id,
+          user_id: row.user_id,
+          country: row.country,
+          level: row.level,
+          status: row.status,
+          legal_name: identity.legalName,
+          date_of_birth: identity.dateOfBirth,
+          document_type: row.document_type,
+          created_at: row.created_at,
+          documents_count: row.documents_count,
+        };
+      });
+      res.json({ items, limit, offset });
+    } catch {
+      return sendError(res, 503, 'Clé de déchiffrement KYC indisponible');
+    }
+  })
+);
+
+app.get(
+  '/v1/admin/kyc/:id/documents',
+  auth,
+  internal,
+  requireRoles('compliance', 'supervisor', 'admin'),
+  asyncRoute(async (req, res) => {
+    if (!pool) return sendError(res, 503, 'Base de données requise');
+    const rows = await query<{ id: string; document_type: string; mime_type: string; ciphertext: Buffer; iv: Buffer; auth_tag: Buffer; created_at: Date }>(
+      'SELECT d.id,d.document_type,d.mime_type,d.ciphertext,d.iv,d.auth_tag,d.created_at FROM kyc_documents d JOIN kyc_cases k ON k.id=d.case_id WHERE k.id=$1 ORDER BY d.document_type',
+      [req.params.id]
+    );
+    if (!rows.rowCount) return sendError(res, 404, 'Dossier ou justificatifs introuvables');
+    let documents: { id: string; documentType: string; mimeType: string; base64: string; createdAt: Date }[];
+    try {
+      documents = rows.rows.map(d => ({
+        id: d.id,
+        documentType: d.document_type,
+        mimeType: d.mime_type,
+        base64: decryptKycDocument(d.ciphertext, d.iv, d.auth_tag).toString('base64'),
+        createdAt: d.created_at,
+      }));
+    } catch {
+      return sendError(res, 503, 'Clé de déchiffrement des justificatifs indisponible');
+    }
+    await query(
+      "INSERT INTO audit_logs(id,actor_id,action,resource_type,resource_id,new_value,correlation_id) VALUES($1,$2,'KYC_DOCUMENTS_VIEWED','kyc_case',$3,$4,$5)",
+      [randomUUID(), req.user!.id, req.params.id, JSON.stringify({ count: documents.length }), req.correlationId]
+    );
+    res.setHeader('Cache-Control', 'no-store, private');
+    res.json({ items: documents });
   })
 );
 
@@ -2402,6 +2635,20 @@ app.post(
     if (!['VERIFIED', 'REJECTED', 'IN_REVIEW'].includes(decision) || !reason) {
       return sendError(res, 400, 'Décision et motif requis');
     }
+    const checks = req.body?.checks;
+    if (decision === 'VERIFIED') {
+      const requiredChecks = ['documentReadable', 'identityMatches', 'selfieMatches', 'screeningCompleted'];
+      if (!checks || typeof checks !== 'object' || requiredChecks.some(key => checks[key] !== true)) {
+        return sendError(res, 400, 'Confirmez chaque contrôle manuel avant de valider le dossier');
+      }
+      const evidence = await query<{ complete: boolean }>(
+        `SELECT (bool_or(d.document_type='ID_FRONT') AND bool_or(d.document_type='SELFIE')
+          AND (k.document_type='PASSPORT' OR bool_or(d.document_type='ID_BACK'))) AS complete
+         FROM kyc_cases k LEFT JOIN kyc_documents d ON d.case_id=k.id WHERE k.id=$1 GROUP BY k.document_type`,
+        [req.params.id]
+      );
+      if (!evidence.rows[0]?.complete) return sendError(res, 409, 'Les justificatifs requis doivent être joints avant validation');
+    }
     const r = await query(
       "UPDATE kyc_cases SET status=$2,decision_reason=$3,reviewed_at=now() WHERE id=$1 AND status IN ('PENDING','IN_REVIEW') RETURNING id,user_id",
       [req.params.id, decision, reason]
@@ -2409,7 +2656,7 @@ app.post(
     if (!r.rowCount) return sendError(res, 404, 'Dossier KYC introuvable');
     await query(
       'INSERT INTO audit_logs(id,actor_id,action,resource_type,resource_id,reason,new_value,correlation_id) VALUES($1,$2,$3,\'kyc_case\',$4,$5,$6,$7)',
-      [randomUUID(), req.user!.id, `KYC_${decision}`, req.params.id, reason, JSON.stringify({ status: decision }), req.correlationId]
+      [randomUUID(), req.user!.id, `KYC_${decision}`, req.params.id, reason, JSON.stringify({ status: decision, checks: decision === 'VERIFIED' ? checks : undefined }), req.correlationId]
     );
     res.json({ id: req.params.id, status: decision });
   })

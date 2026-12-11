@@ -7,7 +7,17 @@
     "orientation": "portrait",
     "userInterfaceStyle": "light",
     "newArchEnabled": true,
-    "plugins": ["expo-router", "expo-secure-store"],
+    "plugins": [
+      "expo-router",
+      "expo-secure-store",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Autorisez Afribuild à sélectionner les photos de votre pièce d’identité.",
+          "cameraPermission": "Autorisez Afribuild à prendre le selfie requis pour la vérification d’identité."
+        }
+      ]
+    ],
     "experiments": { "typedRoutes": true },
     "ios": {
       "bundleIdentifier": "com.afribuild.exchange",

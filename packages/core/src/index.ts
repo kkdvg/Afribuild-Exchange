@@ -5,6 +5,7 @@ export type Asset = {
   name: string;
   glyph: string;
   priceXof: number;
+  priceUsd?: number;
   change24h?: number;
   decimals: number;
   displayDecimals: number;
@@ -21,9 +22,12 @@ export const USDT_SELL_RATE_XOF = 587;
 
 export const ASSETS: Asset[] = [
   { symbol: 'USDT', name: 'Tether TRC-20', glyph: '₮', priceXof: 625, decimals: 6, displayDecimals: 2, network: 'TRON', badgeColor: '#26A17B', iconName: 'cash-outline', coingeckoId: 'tether' },
+  { symbol: 'USDT', name: 'USDT BEP20 (Binance-Peg)', glyph: '₮', priceXof: 625, decimals: 18, displayDecimals: 2, network: 'BEP20', badgeColor: '#26A17B', iconName: 'cash-outline', coingeckoId: 'tether' },
+  { symbol: 'USDT', name: 'Tether TON', glyph: '₮', priceXof: 625, decimals: 6, displayDecimals: 2, network: 'TON', badgeColor: '#26A17B', iconName: 'cash-outline', coingeckoId: 'tether' },
+  { symbol: 'USDT', name: 'Tether Solana', glyph: '₮', priceXof: 625, decimals: 6, displayDecimals: 2, network: 'Solana', badgeColor: '#26A17B', iconName: 'cash-outline', coingeckoId: 'tether' },
   { symbol: 'USDC', name: 'USD Coin', glyph: '$', priceXof: 625, decimals: 6, displayDecimals: 2, network: 'Solana', badgeColor: '#2775CA', iconName: 'logo-usd', coingeckoId: 'usd-coin' },
   { symbol: 'SOL', name: 'Solana', glyph: '◎', priceXof: 128_500, decimals: 9, displayDecimals: 4, network: 'Solana', badgeColor: '#9945FF', iconName: 'sunny-outline', coingeckoId: 'solana' },
-  { symbol: 'TON', name: 'Toncoin', glyph: '◈', priceXof: 3_650, decimals: 9, displayDecimals: 4, network: 'TON', badgeColor: '#0088CC', iconName: 'diamond-outline', coingeckoId: 'the-open-network', requiresMemo: true },
+  { symbol: 'GRAM', name: 'Gram', glyph: '◈', priceXof: 3_650, decimals: 9, displayDecimals: 4, network: 'TON', badgeColor: '#0088CC', iconName: 'diamond-outline', coingeckoId: 'the-open-network' },
   { symbol: 'BNB', name: 'BNB Smart Chain', glyph: '❖', priceXof: 410_000, decimals: 18, displayDecimals: 4, network: 'BSC', badgeColor: '#F3BA2F', iconName: 'cube-outline', coingeckoId: 'binancecoin' },
   { symbol: 'TRX', name: 'TRON', glyph: '♦', priceXof: 135, decimals: 6, displayDecimals: 2, network: 'TRON', badgeColor: '#FF0013', iconName: 'triangle-outline', coingeckoId: 'tron' },
   { symbol: 'XRP', name: 'Ripple', glyph: '✕', priceXof: 920, decimals: 6, displayDecimals: 2, network: 'Ripple', badgeColor: '#23292F', iconName: 'git-compare-outline', coingeckoId: 'ripple', requiresMemo: true },
@@ -343,7 +347,7 @@ export function validateCryptoAddress(address: string, network: string): { valid
       ? { valid: true }
       : { valid: false, error: 'Adresse TRON invalide (format T... + somme de contrôle Base58Check)' };
   }
-  if (net.includes('ethereum') || net.includes('erc20') || net.includes('polygon') || net.includes('bsc')) {
+  if (net.includes('ethereum') || net.includes('erc20') || net.includes('polygon') || net.includes('bsc') || net.includes('bep20')) {
     const ok = /^0x[0-9a-fA-F]{40}$/.test(clean);
     return ok
       ? { valid: true }

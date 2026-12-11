@@ -1,0 +1,173 @@
+import { useState } from 'react';
+import { ActivityIndicator, Image, Pressable, Text, TextInput, View } from 'react-native';
+import * as ImagePicker from 'expo-image-picker';
+import { C, styles as s } from './styles';
+
+type DocumentKind = 'ID_FRONT' | 'ID_BACK' | 'SELFIE';
+type SelectedDocument = { base64: string; mimeType: string; uri: string; fileSize?: number };
+export type KycCase = { status: string; decision_reason?: string | null };
+
+const documents: { kind: DocumentKind; label: string; hint: string }[] = [
+  { kind: 'ID_FRONT', label: 'Recto de la pièce', hint: 'Photo nette, document entier et lisible' },
+  { kind: 'ID_BACK', label: 'Verso de la pièce', hint: 'Ajoutez le verso même si les informations semblent répétées' },
+  { kind: 'SELFIE', label: 'Selfie de vérification', hint: 'Visage visible, sans lunettes de soleil ni filtre' },
+];
+
+export function KycPanel({
+  request,
+  latestCase,
+  onStatusChange,
+}: {
+  request: (path: string, init?: RequestInit) => Promise<Response>;
+  latestCase: KycCase | null;
+  onStatusChange: (status: string) => void;
+}) {
+  const [legalName, setLegalName] = useState('');
+  const [dateOfBirth, setDateOfBirth] = useState('');
+  const [documentType, setDocumentType] = useState<'NATIONAL_ID' | 'PASSPORT' | 'DRIVER_LICENSE'>('NATIONAL_ID');
+  const [consent, setConsent] = useState(false);
+  const [selected, setSelected] = useState<Partial<Record<DocumentKind, SelectedDocument>>>({});
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+
+  async function pickDocument(kind: DocumentKind) {
+    setError('');
+    try {
+      const result = kind === 'SELFIE'
+        ? await ImagePicker.launchCameraAsync({ mediaTypes: ['images'], cameraType: ImagePicker.CameraType.front, allowsEditing: false, base64: true, quality: 0.8 })
+        : await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], allowsEditing: false, base64: true, quality: 0.8 });
+      if (result.canceled || !result.assets?.[0]) return;
+      const asset = result.assets[0];
+      if (!asset.base64) {
+        setError('Impossible de lire cette image. Reprenez la photo ou choisissez un autre fichier.');
+        return;
+      }
+      if (asset.fileSize && asset.fileSize > 4 * 1024 * 1024) {
+        setError('Chaque image doit faire 4 Mo maximum.');
+        return;
+      }
+      const mimeType = asset.mimeType === 'image/png' ? 'image/png' : 'image/jpeg';
+      setSelected(current => ({ ...current, [kind]: { base64: asset.base64!, mimeType, uri: asset.uri, fileSize: asset.fileSize } }));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Accès à la caméra ou aux photos refusé');
+    }
+  }
+
+  async function submit() {
+    setError('');
+    setNotice('');
+    if (!legalName.trim() || !/^\d{4}-\d{2}-\d{2}$/.test(dateOfBirth)) {
+      setError('Renseignez votre nom légal complet et votre date de naissance.');
+      return;
+    }
+    const requiredKinds: DocumentKind[] = documentType === 'PASSPORT' ? ['ID_FRONT', 'SELFIE'] : ['ID_FRONT', 'ID_BACK', 'SELFIE'];
+    if (!requiredKinds.every(kind => selected[kind])) {
+      setError(documentType === 'PASSPORT' ? 'Ajoutez la page d’identité du passeport et le selfie.' : 'Ajoutez le recto, le verso et le selfie pour continuer.');
+      return;
+    }
+    if (!consent) {
+      setError('Votre consentement au traitement de ces pièces est nécessaire.');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const draftResponse = await request('/v1/kyc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ legalName: legalName.trim(), dateOfBirth, documentType, consent }),
+      });
+      const draft = await draftResponse.json();
+      if (!draftResponse.ok) throw new Error(draft.error || 'Impossible de créer le dossier KYC');
+
+      for (const { kind } of documents) {
+        const image = selected[kind]!;
+        const upload = await request(`/v1/kyc/${draft.id}/documents/${kind}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/vnd.afribuild.kyc' },
+          body: JSON.stringify({ mimeType: image.mimeType, base64: image.base64 }),
+        });
+        const result = await upload.json();
+        if (!upload.ok) throw new Error(result.error || `Échec de l’envoi : ${kind}`);
+      }
+
+      const submitted = await request(`/v1/kyc/${draft.id}/submit`, { method: 'POST' });
+      const result = await submitted.json();
+      if (!submitted.ok) throw new Error(result.error || 'Impossible de transmettre le dossier');
+      onStatusChange(result.status || 'PENDING');
+      setNotice('Dossier transmis. Notre équipe examinera les pièces et actualisera ce statut.');
+      setSelected({});
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Transmission du dossier impossible');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (latestCase?.status === 'VERIFIED') {
+    return <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}><Text style={{ fontSize: 13, color: C.green, fontWeight: '800' }}>Identité vérifiée</Text></View>;
+  }
+  if (latestCase?.status === 'PENDING' || latestCase?.status === 'IN_REVIEW') {
+    return <Text style={s.settingsDrawerText}>Votre dossier est {latestCase.status === 'PENDING' ? 'en attente de revue' : 'en cours de revue'}. Les justificatifs ont été transmis de manière chiffrée.</Text>;
+  }
+
+  return (
+    <View>
+      {latestCase?.status === 'REJECTED' && !!latestCase.decision_reason && (
+        <Text style={{ color: C.danger, fontSize: 12, lineHeight: 17, fontWeight: '700', marginBottom: 10 }}>
+          Dossier précédent rejeté : {latestCase.decision_reason}. Vous pouvez transmettre de nouvelles pièces.
+        </Text>
+      )}
+      <Text style={s.settingsDrawerText}>Saisissez les informations telles qu’elles apparaissent sur votre pièce officielle. Les photos sont chiffrées pendant leur stockage et accessibles uniquement à l’équipe conformité.</Text>
+      <Text style={s.selectorLabel}>Nom légal complet</Text>
+      <TextInput value={legalName} onChangeText={setLegalName} autoCapitalize="words" placeholder="Nom et prénoms inscrits sur la pièce" placeholderTextColor={C.mutedLight} style={s.addressInput} />
+      <Text style={s.selectorLabel}>Date de naissance</Text>
+      <TextInput value={dateOfBirth} onChangeText={setDateOfBirth} placeholder="AAAA-MM-JJ" placeholderTextColor={C.mutedLight} style={s.addressInput} />
+
+      <Text style={s.selectorLabel}>Type de pièce</Text>
+      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 7, marginTop: 2 }}>
+        {([
+          ['NATIONAL_ID', 'Carte d’identité'], ['PASSPORT', 'Passeport'], ['DRIVER_LICENSE', 'Permis'],
+        ] as const).map(([value, label]) => (
+          <Pressable key={value} onPress={() => setDocumentType(value)} style={[s.chip, documentType === value && s.chipSelected]}>
+            <Text style={[s.chipText, documentType === value && s.chipTextSelected]}>{label}</Text>
+          </Pressable>
+        ))}
+      </View>
+
+      <Text style={[s.selectorLabel, { marginTop: 18 }]}>Justificatifs à fournir</Text>
+      <View style={{ gap: 8 }}>
+        {documents.filter(item => documentType !== 'PASSPORT' || item.kind !== 'ID_BACK').map(item => {
+          const image = selected[item.kind];
+          return (
+            <View key={item.kind} style={{ flexDirection: 'row', alignItems: 'center', gap: 10, padding: 10, borderRadius: 13, backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: image ? '#B2D8C8' : C.line }}>
+              {image ? <Image source={{ uri: image.uri }} style={{ width: 46, height: 46, borderRadius: 9, backgroundColor: C.pale }} /> : <View style={{ width: 46, height: 46, borderRadius: 9, backgroundColor: C.pale, alignItems: 'center', justifyContent: 'center' }}><Text style={{ fontSize: 18, color: C.muted }}>＋</Text></View>}
+              <View style={{ flex: 1 }}>
+                <Text style={{ fontSize: 12, color: C.ink, fontWeight: '800' }}>{item.label}</Text>
+                <Text style={{ fontSize: 10, color: C.muted, marginTop: 2 }}>{image ? 'Image prête à envoyer' : item.hint}</Text>
+              </View>
+              <Pressable onPress={() => void pickDocument(item.kind)} disabled={busy} style={{ paddingHorizontal: 11, paddingVertical: 8, borderRadius: 9, backgroundColor: C.greenLight }}>
+                <Text style={{ color: C.green, fontWeight: '900', fontSize: 11 }}>{image ? 'Changer' : 'Ajouter'}</Text>
+              </Pressable>
+            </View>
+          );
+        })}
+      </View>
+
+      <Pressable onPress={() => setConsent(value => !value)} accessibilityRole="checkbox" accessibilityState={{ checked: consent }} style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 9, marginTop: 16 }}>
+        <View style={{ width: 20, height: 20, borderRadius: 6, borderWidth: 1, borderColor: consent ? C.green : C.line, backgroundColor: consent ? C.green : '#FFFFFF', alignItems: 'center', justifyContent: 'center' }}>
+          {consent && <Text style={{ color: '#FFFFFF', fontSize: 13, fontWeight: '900' }}>✓</Text>}
+        </View>
+        <Text style={{ flex: 1, color: C.muted, fontSize: 11, lineHeight: 16 }}>J’autorise Afribuild à traiter ces informations et justificatifs pour vérifier mon identité, prévenir la fraude et conserver la preuve de ma décision selon la politique de confidentialité.</Text>
+      </Pressable>
+
+      {!!error && <Text style={{ color: C.danger, fontSize: 12, fontWeight: '700', marginTop: 12 }}>{error}</Text>}
+      {!!notice && <Text style={s.notice}>{notice}</Text>}
+      <Pressable onPress={() => void submit()} disabled={busy} style={[s.primaryButton, { alignSelf: 'stretch', marginTop: 14, opacity: busy ? 0.65 : 1 }]}>
+        {busy ? <ActivityIndicator color={C.limeDark} /> : <Text style={s.primaryButtonText}>Envoyer pour vérification</Text>}
+      </Pressable>
+      <Text style={{ color: C.mutedLight, fontSize: 10, lineHeight: 15, marginTop: 9 }}>Photos JPEG/PNG, 4 Mo maximum chacune. La revue est manuelle ; ne transmettez pas de données de production avant validation de vos règles de conservation et de confidentialité.</Text>
+    </View>
+  );
+}

@@ -27,6 +27,7 @@ import {
 import { C, styles as s } from '../src/styles';
 import { useTelegram } from '../src/telegram';
 import { API, AuthPanel, loadToken, refreshSessionToken, saveSessionTokens } from '../src/AuthPanel';
+import { KycPanel, type KycCase } from '../src/KycPanel';
 import { useI18n } from '../src/i18n';
 
 type Tab = 'home' | 'trade' | 'activity' | 'settings';
@@ -41,8 +42,17 @@ function AssetVectorIcon({ asset, size = 18 }: { asset: Asset; size?: number }) 
   if (asset.symbol === 'BNB') {
     return <View style={{ width: size, height: size, alignItems: 'center', justifyContent: 'center' }}><View style={{ width: size * .42, height: size * .42, borderWidth: size * .12, borderColor: asset.badgeColor, transform: [{ rotate: '45deg' }] }} /><View style={{ position: 'absolute', width: size * .2, height: size * .2, backgroundColor: asset.badgeColor, transform: [{ rotate: '45deg' }] }} /></View>;
   }
-  const mark = asset.symbol === 'USDT' ? '₮' : asset.symbol === 'USDC' ? '$' : asset.symbol === 'TON' ? 'T' : asset.symbol === 'TRX' ? '△' : asset.symbol === 'XRP' ? 'X' : 'Ð';
+  const mark = asset.symbol === 'USDT' ? '₮' : asset.symbol === 'USDC' ? '$' : asset.symbol === 'GRAM' ? 'G' : asset.symbol === 'TRX' ? '△' : asset.symbol === 'XRP' ? 'X' : 'Ð';
   return <View style={logoStyle}><Text style={markStyle}>{mark}</Text></View>;
+}
+
+function formatUsd(value: number): string {
+  return new Intl.NumberFormat('en-US', {
+    style: 'currency',
+    currency: 'USD',
+    minimumFractionDigits: 2,
+    maximumFractionDigits: value < 1 ? 4 : 2,
+  }).format(value);
 }
 
 function getStatusBadgeStyle(status: string): { bg: string; fg: string; label: string } {
@@ -92,10 +102,16 @@ export default function Home() {
 
   // Selected Assets & Providers
   const [selectedAssetSymbol, setSelectedAssetSymbol] = useState<string>(ASSETS[0].symbol);
+  const [selectedAssetNetwork, setSelectedAssetNetwork] = useState<string>(ASSETS[0].network);
   const selectedAsset = useMemo(
-    () => marketAssets.find(a => a.symbol === selectedAssetSymbol) || marketAssets[0],
-    [marketAssets, selectedAssetSymbol]
+    () => marketAssets.find(a => a.symbol === selectedAssetSymbol && a.network === selectedAssetNetwork) || marketAssets[0],
+    [marketAssets, selectedAssetSymbol, selectedAssetNetwork]
   );
+
+  function selectAsset(asset: Asset) {
+    setSelectedAssetSymbol(asset.symbol);
+    setSelectedAssetNetwork(asset.network);
+  }
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>(PAYMENT_METHODS[0]);
   const [assetPickerTarget, setAssetPickerTarget] = useState<'source' | 'target' | null>(null);
 
@@ -128,7 +144,7 @@ export default function Home() {
 
   // Account & Security
   const [kycStatus, setKycStatus] = useState('NOT_SUBMITTED');
-  const [kycBusy, setKycBusy] = useState(false);
+  const [kycCase, setKycCase] = useState<KycCase | null>(null);
   const [mfaEnabled, setMfaEnabled] = useState(false);
   const [mfaSecret, setMfaSecret] = useState('');
   const [mfaCode, setMfaCode] = useState('');
@@ -239,7 +255,7 @@ export default function Home() {
     quoteAttempt.current = null;
     idempotencyKey.current = null;
     setNotice(null);
-  }, [kind, selectedAssetSymbol]);
+  }, [kind, selectedAssetSymbol, selectedAssetNetwork]);
 
   // Load saved token, server health & live market prices (refreshed every 60s)
   useEffect(() => {
@@ -343,7 +359,9 @@ export default function Home() {
       .then(async k => {
         if (k.ok) {
           const d = await k.json();
-          setKycStatus(d.cases?.[0]?.status || d.status || 'NOT_SUBMITTED');
+          const latest = d.cases?.[0] || null;
+          setKycCase(latest);
+          setKycStatus(latest?.status || d.status || 'NOT_SUBMITTED');
         }
       })
       .catch(() => setKycStatus('NOT_CONFIGURED'));
@@ -364,7 +382,7 @@ export default function Home() {
     if (!telegram.inside || !mb) return;
     if (tab === 'trade' && !confirmOpen && !assetPickerTarget) {
       const label =
-        kind === 'buy' ? `Acheter (${formatXof(amountNumber)} XOF)` : `Vendre ${selectedAsset.symbol}`;
+        kind === 'buy' ? `Acheter (${formatXof(amountNumber)} XOF)` : `Vendre ${selectedAsset.symbol} · ${selectedAsset.network}`;
       mb.setText(label);
       if (disabledReason || busy) mb.disable();
       else mb.enable();
@@ -377,7 +395,7 @@ export default function Home() {
     } else {
       mb.hide();
     }
-  }, [telegram, tab, confirmOpen, assetPickerTarget, kind, amountNumber, selectedAsset.symbol, disabledReason, busy, handleOpenConfirm]);
+  }, [telegram, tab, confirmOpen, assetPickerTarget, kind, amountNumber, selectedAsset.symbol, selectedAsset.network, disabledReason, busy, handleOpenConfirm]);
 
   async function submitOrder() {
     setConfirmOpen(false);
@@ -409,6 +427,7 @@ export default function Home() {
             amount: kind === 'buy' ? amountNumber : undefined,
             cryptoAmount: kind === 'sell' ? cryptoAmount : undefined,
             asset: selectedAsset.symbol,
+            network: selectedAsset.network,
             paymentMethod: paymentMethod.id,
             country: 'TG',
           }),
@@ -430,6 +449,7 @@ export default function Home() {
           amount: kind === 'buy' ? amountNumber : 0,
           cryptoAmount: kind === 'sell' ? cryptoAmount : undefined,
           asset: selectedAsset.symbol,
+          network: selectedAsset.network,
           paymentMethod: paymentMethod.id,
           payoutPhone: kind === 'sell' ? payoutPhone : undefined,
           payoutName: kind === 'sell' ? payoutName : undefined,
@@ -664,14 +684,14 @@ export default function Home() {
                 </View>
 
                 <View style={s.marketGrid}>
-                  {marketAssets.map(asset => (
+                  {[...new Map(marketAssets.map(asset => [asset.symbol, asset])).values()].map(asset => (
                     <Pressable
                       key={asset.symbol}
                       style={s.assetCard}
                       accessibilityRole="button"
-                      accessibilityLabel={`${asset.name}, ${hasLivePrices && Number(asset.priceXof) > 0 ? `${formatXof(asset.priceXof)} FCFA` : 'cours indisponible'}`}
+                      accessibilityLabel={`${asset.name}, ${hasLivePrices && Number(asset.priceUsd) > 0 ? `${formatUsd(Number(asset.priceUsd))} USD` : 'cours indisponible'}`}
                       onPress={() => {
-                        setSelectedAssetSymbol(asset.symbol);
+                        selectAsset(asset);
                         setKind('buy');
                         setTab('trade');
                       }}
@@ -708,7 +728,7 @@ export default function Home() {
                       </View>
                       <Text style={s.assetName}>{asset.name}</Text>
                       <Text style={s.assetPrice}>
-                        {hasLivePrices && Number(asset.priceXof) > 0 ? <>{formatXof(asset.priceXof)} <Text style={s.currency}>FCFA</Text></> : '—'}
+                        {hasLivePrices && Number(asset.priceUsd) > 0 ? <>{formatUsd(Number(asset.priceUsd))} <Text style={s.currency}>USD</Text></> : '—'}
                       </Text>
                       <Text style={s.assetSymbol}>{asset.symbol} · {asset.network}</Text>
                     </Pressable>
@@ -1088,8 +1108,8 @@ export default function Home() {
                       </View>
                       {marketAssets.map((a, idx) => (
                         <Pressable
-                          key={a.symbol}
-                          onPress={() => setSelectedAssetSymbol(a.symbol)}
+                          key={`${a.symbol}:${a.network}`}
+                          onPress={() => selectAsset(a)}
                           style={[
                             s.settingsRow,
                             { paddingHorizontal: 4, paddingVertical: 10, minHeight: 48 },
@@ -1146,6 +1166,7 @@ export default function Home() {
                           <View>
                             <Text style={s.orderAsset}>
                               {String(o.kind || 'Ordre').toUpperCase()} · {String(o.crypto_asset || o.asset || 'USDT')}
+                              {o.crypto_network ? ` · ${String(o.crypto_network)}` : ''}
                               {o.target_asset ? ` → ${o.target_asset}` : ''}
                             </Text>
                             <Text style={s.orderAmount}>
@@ -1244,19 +1265,20 @@ export default function Home() {
                       </View>
                       <View style={s.settingsRowContent}>
                         <Text style={s.settingsRowTitle}>Vérification d’identité (KYC)</Text>
-                        <Text style={s.settingsRowDesc}>Niveau 1 standard · Plafond 5 000 000 XOF</Text>
+                        <Text style={s.settingsRowDesc}>Pièce officielle · revue manuelle</Text>
                       </View>
                       <View style={s.settingsRowRight}>
                         <View
                           style={[
                             s.settingsTagPill,
                             {
-                              backgroundColor:
-                                kycStatus === 'VERIFIED'
-                                  ? C.greenLight
-                                  : kycStatus === 'PENDING'
-                                  ? C.goldLight
-                                  : C.pale,
+                              backgroundColor: ['VERIFIED'].includes(kycStatus)
+                                ? C.greenLight
+                                : ['PENDING', 'IN_REVIEW'].includes(kycStatus)
+                                ? C.goldLight
+                                : ['REJECTED', 'EXPIRED'].includes(kycStatus)
+                                ? C.dangerLight
+                                : C.pale,
                             },
                           ]}
                         >
@@ -1264,16 +1286,17 @@ export default function Home() {
                             style={[
                               s.settingsTagText,
                               {
-                                color:
-                                  kycStatus === 'VERIFIED'
-                                    ? C.green
-                                    : kycStatus === 'PENDING'
-                                    ? C.gold
-                                    : C.muted,
+                                color: kycStatus === 'VERIFIED'
+                                  ? C.green
+                                  : ['PENDING', 'IN_REVIEW'].includes(kycStatus)
+                                  ? C.gold
+                                  : ['REJECTED', 'EXPIRED'].includes(kycStatus)
+                                  ? C.danger
+                                  : C.muted,
                               },
                             ]}
                           >
-                            {kycStatus === 'VERIFIED' ? 'Vérifié' : kycStatus === 'PENDING' ? 'En attente' : 'Standard'}
+                            {kycStatus === 'VERIFIED' ? 'Vérifié' : kycStatus === 'PENDING' ? 'En attente' : kycStatus === 'IN_REVIEW' ? 'En revue' : kycStatus === 'DRAFT' ? 'À compléter' : kycStatus === 'REJECTED' ? 'Rejeté' : kycStatus === 'EXPIRED' ? 'Expiré' : 'À vérifier'}
                           </Text>
                         </View>
                         <Ionicons
@@ -1286,37 +1309,9 @@ export default function Home() {
 
                     {expandedSetting === 'kyc' && (
                       <View style={s.settingsDrawer}>
-                        <Text style={s.settingsDrawerTitle}>Statut de conformité réglementaire</Text>
-                        <Text style={s.settingsDrawerText}>
-                          La vérification Niveau 1 permet d'effectuer des opérations jusqu'à 5 000 000 XOF/jour dans la zone UEMOA.
-                        </Text>
+                        <Text style={s.settingsDrawerTitle}>Vérification manuelle de votre identité</Text>
                         {token ? (
-                          <Pressable
-                            disabled={kycBusy}
-                            onPress={async () => {
-                              setKycBusy(true);
-                              try {
-                                const r = await authFetch('/v1/kyc', {
-                                  method: 'POST',
-                                  headers: { 'Content-Type': 'application/json' },
-                                  body: JSON.stringify({ country: 'TG' }),
-                                });
-                                const d = await r.json();
-                                setKycStatus(d.status || d.error || 'PENDING');
-                              } catch {
-                                setKycStatus('Erreur');
-                              } finally {
-                                setKycBusy(false);
-                              }
-                            }}
-                            style={[s.primaryButton, { alignSelf: 'flex-start', minHeight: 44, marginTop: 4 }]}
-                          >
-                            {kycBusy ? (
-                              <ActivityIndicator size="small" color={C.limeDark} />
-                            ) : (
-                              <Text style={s.primaryButtonText}>{t.btnRequestKyc}</Text>
-                            )}
-                          </Pressable>
+                          <KycPanel request={authFetch} latestCase={kycCase} onStatusChange={status => { setKycStatus(status); setKycCase({ status }); }} />
                         ) : (
                           <Pressable
                             onPress={() => router.push('/login')}
@@ -1782,14 +1777,14 @@ export default function Home() {
                   {marketAssets.map(asset => {
                     const isCurrent =
                       assetPickerTarget === 'source'
-                        ? kind === 'sell' && selectedAsset.symbol === asset.symbol
-                        : kind === 'buy' && selectedAsset.symbol === asset.symbol;
+                        ? kind === 'sell' && selectedAsset.symbol === asset.symbol && selectedAsset.network === asset.network
+                        : kind === 'buy' && selectedAsset.symbol === asset.symbol && selectedAsset.network === asset.network;
 
                     return (
                       <Pressable
-                        key={asset.symbol}
+                        key={`${asset.symbol}:${asset.network}`}
                         onPress={() => {
-                          setSelectedAssetSymbol(asset.symbol);
+                          selectAsset(asset);
                           setKind(assetPickerTarget === 'source' ? 'sell' : 'buy');
                           setAssetPickerTarget(null);
                           quoteAttempt.current = null;
@@ -1979,6 +1974,7 @@ export default function Home() {
                     <Text style={s.quoteLabel}>Actif Crypto</Text>
                     <Text style={s.quoteValue}>
                       {String(selectedOrder.crypto_asset)}
+                      {selectedOrder.crypto_network ? ` · ${String(selectedOrder.crypto_network)}` : ''}
                       {selectedOrder.target_asset ? ` → ${String(selectedOrder.target_asset)}` : ''}
                     </Text>
                   </View>

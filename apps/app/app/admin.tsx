@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { ActivityIndicator, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
+import { ActivityIndicator, Image, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
 import { Link, Stack } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { AuthPanel, API, loadToken, refreshSessionToken } from '../src/AuthPanel';
@@ -21,6 +21,9 @@ const endpoints: Record<Section, string> = {
 };
 
 const PAGE_SIZE = 25;
+type KycDocument = { id: string; documentType: string; mimeType: string; base64: string };
+type KycChecks = { documentReadable: boolean; identityMatches: boolean; selfieMatches: boolean; screeningCompleted: boolean };
+const emptyKycChecks: KycChecks = { documentReadable: false, identityMatches: false, selfieMatches: false, screeningCompleted: false };
 
 export default function AdminPage() {
   const { lang, setLang, t } = useI18n();
@@ -32,8 +35,11 @@ export default function AdminPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [refresh, setRefresh] = useState(0);
-  const [pending, setPending] = useState<{ path: string; payload: Record<string, string> } | null>(null);
+  const [pending, setPending] = useState<{ path: string; payload: Record<string, string | KycChecks> } | null>(null);
   const [reason, setReason] = useState('');
+  const [kycDocuments, setKycDocuments] = useState<Record<string, KycDocument[]>>({});
+  const [kycDocumentsLoading, setKycDocumentsLoading] = useState<string | null>(null);
+  const [kycChecks, setKycChecks] = useState<Record<string, KycChecks>>({});
 
   useEffect(() => {
     void loadToken()
@@ -87,9 +93,32 @@ export default function AdminPage() {
     };
   }, [token, section, offset, refresh]);
 
-  function decide(path: string, payload: Record<string, string>) {
+  function decide(path: string, payload: Record<string, string | KycChecks>) {
     setPending({ path, payload });
     setReason('');
+  }
+
+  async function loadKycDocuments(id: string) {
+    if (!token) return;
+    setKycDocumentsLoading(id);
+    setError('');
+    try {
+      let response = await fetch(`${API}/v1/admin/kyc/${id}/documents`, { headers: { Authorization: `Bearer ${token}` } });
+      if (response.status === 401) {
+        const nextToken = await refreshSessionToken();
+        if (nextToken) {
+          setToken(nextToken);
+          response = await fetch(`${API}/v1/admin/kyc/${id}/documents`, { headers: { Authorization: `Bearer ${nextToken}` } });
+        }
+      }
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Chargement des justificatifs refusé');
+      setKycDocuments(current => ({ ...current, [id]: data.items || [] }));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Chargement des justificatifs impossible');
+    } finally {
+      setKycDocumentsLoading(null);
+    }
   }
 
   async function confirmDecision() {
@@ -336,6 +365,29 @@ export default function AdminPage() {
                     row.status
                   )} · Réf: ${String(row.id).slice(0, 14)}`}
                 >
+                  <View style={{ gap: 7, marginTop: 10 }}>
+                    {([
+                      ['documentReadable', 'Pièce lisible et complète'],
+                      ['identityMatches', 'Nom et date comparés à la pièce'],
+                      ['selfieMatches', 'Selfie comparé à la photo du document'],
+                      ['screeningCompleted', 'Contrôle PEP/sanctions effectué manuellement'],
+                    ] as const).map(([key, label]) => {
+                      const checks = kycChecks[String(row.id)] || emptyKycChecks;
+                      return (
+                        <Pressable
+                          key={key}
+                          onPress={() => setKycChecks(current => ({
+                            ...current,
+                            [String(row.id)]: { ...(current[String(row.id)] || emptyKycChecks), [key]: !checks[key] },
+                          }))}
+                          style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}
+                        >
+                          <Ionicons name={checks[key] ? 'checkbox' : 'square-outline'} size={19} color={checks[key] ? C.green : C.muted} />
+                          <Text style={{ color: C.ink, fontSize: 12 }}>{label}</Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
                   <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
                     <Action
                       text="Valider l’ordre"
@@ -355,12 +407,30 @@ export default function AdminPage() {
                 <Card
                   key={i}
                   title={`Dossier KYC: ${String(row.id).slice(0, 14)}`}
-                  subtitle={`Pays: ${String(row.country)} · Niveau: ${String(row.level)} · Statut actuel: ${String(row.status)}`}
+                  subtitle={`${String(row.legal_name || 'Nom non renseigné')} · Né(e) le ${String(row.date_of_birth || '—')} · ${String(row.document_type || 'Pièce —')} · ${String(row.country)} · Pièces: ${String(row.documents_count || 0)}/${row.document_type === 'PASSPORT' ? 2 : 3} · ${String(row.status)}`}
                 >
+                  <Pressable onPress={() => void loadKycDocuments(String(row.id))} style={{ alignSelf: 'flex-start', paddingHorizontal: 12, paddingVertical: 9, borderRadius: 9, backgroundColor: C.blueLight, marginTop: 10 }}>
+                    <Text style={{ color: C.blue, fontSize: 12, fontWeight: '800' }}>{kycDocumentsLoading === String(row.id) ? 'Chargement…' : 'Afficher les pièces chiffrées'}</Text>
+                  </Pressable>
+                  {!!kycDocuments[String(row.id)]?.length && (
+                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginTop: 12 }}>
+                      {kycDocuments[String(row.id)].map(doc => (
+                        <View key={doc.id} style={{ width: 150, padding: 7, borderRadius: 12, backgroundColor: C.pale, borderWidth: 1, borderColor: C.line }}>
+                          <Image source={{ uri: `data:${doc.mimeType};base64,${doc.base64}` }} resizeMode="contain" style={{ width: 134, height: 120, backgroundColor: '#FFFFFF', borderRadius: 8 }} />
+                          <Text style={{ fontSize: 10, fontWeight: '800', color: C.ink, marginTop: 5 }}>{doc.documentType}</Text>
+                        </View>
+                      ))}
+                    </View>
+                  )}
                   <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
                     <Action
+                      text="Mettre en revue"
+                      onPress={() => void decide(`/v1/admin/kyc/${row.id}/decision`, { decision: 'IN_REVIEW' })}
+                    />
+                    <Action
                       text="Valider KYC"
-                      onPress={() => void decide(`/v1/admin/kyc/${row.id}/decision`, { decision: 'VERIFIED' })}
+                      disabled={!Object.values(kycChecks[String(row.id)] || emptyKycChecks).every(Boolean)}
+                      onPress={() => void decide(`/v1/admin/kyc/${row.id}/decision`, { decision: 'VERIFIED', checks: kycChecks[String(row.id)] || emptyKycChecks })}
                     />
                     <Action
                       text="Rejeter KYC"
@@ -523,10 +593,11 @@ function Card({ title, subtitle, children }: { title: string; subtitle: string; 
   );
 }
 
-function Action({ text, onPress, danger }: { text: string; onPress: () => void; danger?: boolean }) {
+function Action({ text, onPress, danger, disabled }: { text: string; onPress: () => void; danger?: boolean; disabled?: boolean }) {
   return (
     <Pressable
       onPress={onPress}
+      disabled={disabled}
       style={{
         backgroundColor: danger ? '#FEF2F2' : '#F0F9F5',
         paddingHorizontal: 14,
@@ -536,6 +607,7 @@ function Action({ text, onPress, danger }: { text: string; onPress: () => void; 
         borderRadius: 8,
         borderWidth: 1,
         borderColor: danger ? '#FECACA' : '#C2E7D7',
+        opacity: disabled ? 0.5 : 1,
       }}
     >
       <Text style={{ fontSize: 12, fontWeight: '800', color: danger ? '#DC2626' : C.green }}>{text}</Text>
