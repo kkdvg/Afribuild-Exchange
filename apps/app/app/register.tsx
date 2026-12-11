@@ -13,6 +13,7 @@ import { Stack, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { C, styles as s } from '../src/styles';
 import { API, saveSessionTokens } from '../src/AuthPanel';
+import { useTelegram } from '../src/telegram';
 
 const COUNTRIES = [
   { code: 'TG', name: 'Togo (+228)', prefix: '+228' },
@@ -26,6 +27,7 @@ const COUNTRIES = [
 
 export default function RegisterScreen() {
   const router = useRouter();
+  const telegram = useTelegram();
   const [nom, setNom] = useState('');
   const [prenom, setPrenom] = useState('');
   const [country, setCountry] = useState(COUNTRIES[0]);
@@ -40,6 +42,7 @@ export default function RegisterScreen() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [info, setInfo] = useState('');
+
 
   async function handleRegister() {
     setError('');
@@ -76,21 +79,16 @@ export default function RegisterScreen() {
           phone: formattedPhone,
           country: country.code,
           password,
+          telegramInitData: telegram.initData || undefined,
         }),
       });
 
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Erreur lors de la création du compte');
 
-      if (data.verificationRequired) {
-        setOtpStep(true);
-        setInfo(`Un code de vérification à 6 chiffres a été envoyé au ${formattedPhone}.`);
-      } else if (data.accessToken) {
-        await saveSessionTokens(data.accessToken, data.refreshToken || null);
-        router.replace('/');
-      } else {
-        router.replace('/login');
-      }
+      if (!data.accessToken) throw new Error('Le serveur doit etre mis a jour pour activer les comptes sans code SMS.');
+      await saveSessionTokens(data.accessToken, data.refreshToken || null);
+      router.replace('/');
     } catch (e) {
       setError(
         e instanceof TypeError && /fetch/i.test(e.message)
@@ -152,6 +150,7 @@ export default function RegisterScreen() {
     }
   }
 
+
   return (
     <>
       <Stack.Screen options={{ title: 'Inscription · Afribuild', headerShown: false }} />
@@ -180,15 +179,9 @@ export default function RegisterScreen() {
           >
             <View style={s.registerHero}>
               <Text style={s.registerHeroEyebrow}>AFRIBUILD EXCHANGE · XOF</Text>
-              <Text style={s.registerHeroTitle}>
-                {otpStep ? 'Confirmez votre numéro' : 'Votre compte, en quelques étapes'}
-              </Text>
-              <Text style={s.registerHeroSub}>
-                {otpStep
-                  ? `Saisissez le code à 6 chiffres envoyé au ${fullPhone}`
-                  : 'Achetez et vendez vos cryptos avec des frais affichés avant confirmation.'}
-              </Text>
-              {!otpStep && <View style={s.registerSecure}><Ionicons name="shield-checkmark" size={15} color="#A7F3D0" /><Text style={s.registerSecureText}>Inscription sécurisée · vérification par SMS</Text></View>}
+              <Text style={s.registerHeroTitle}>Votre compte, en quelques ?tapes</Text>
+              <Text style={s.registerHeroSub}>Achetez et vendez vos cryptos avec des frais affich?s avant confirmation. Vous pourrez ajouter et v?rifier votre e-mail apr?s la cr?ation.</Text>
+              <View style={s.registerSecure}><Ionicons name="shield-checkmark" size={15} color="#A7F3D0" /><Text style={s.registerSecureText}>Aucun code SMS requis</Text></View>
             </View>
 
             <View style={[s.tradeCard, { padding: 22, borderRadius: 20 }]}>

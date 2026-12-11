@@ -134,6 +134,8 @@ const REFRESH_TOKEN_TTL_SECONDS = 86400 * 7; // 7 days
 type User = {
   id: string;
   email?: string;
+  pendingEmail?: string;
+  emailVerifiedAt?: number;
   phone?: string;
   displayName?: string;
   country: string;
@@ -501,7 +503,7 @@ function assetNetworkId(network: string): string {
   return network === 'BEP20' ? 'bsc' : network === 'TRON' ? 'tron' : network.toLowerCase();
 }
 
-async function dispatchOtpChallenge(destination: string, purpose: 'login' | 'register' | 'recovery') {
+async function dispatchOtpChallenge(destination: string, purpose: 'login' | 'register' | 'recovery' | 'email-verification') {
   const email = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(destination);
   const otpUrl = process.env.OTP_PROVIDER_URL;
   if (isProduction && (!otpUrl || !process.env.OTP_PROVIDER_TOKEN)) {
@@ -779,6 +781,30 @@ app.post(
   })
 );
 
+function verifyTelegramInitData(initData: string): { id: string; first_name?: string } | null {
+  const botToken = process.env.TELEGRAM_BOT_TOKEN;
+  if (!botToken || !initData) return null;
+  try {
+    const params = new URLSearchParams(initData);
+    const hash = params.get('hash');
+    const authDate = Number(params.get('auth_date'));
+    if (!hash || !authDate || Math.abs(Date.now() / 1000 - authDate) > 300) return null;
+    const check = [...params.entries()]
+      .filter(([key]) => key !== 'hash')
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([key, value]) => key + '=' + value)
+      .join('\n');
+    const secret = createHmac('sha256', 'WebAppData').update(botToken).digest();
+    const expected = createHmac('sha256', secret).update(check).digest();
+    const actual = Buffer.from(hash, 'hex');
+    if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) return null;
+    const user = JSON.parse(params.get('user') || '{}') as { id?: number | string; first_name?: string };
+    return user.id ? { id: String(user.id), first_name: user.first_name } : null;
+  } catch {
+    return null;
+  }
+}
+
 app.post(
   '/v1/auth/register',
   authRateLimit,
@@ -788,6 +814,9 @@ app.post(
     const phone = asText(req.body?.phone || req.body?.numero, 40).replace(/\s+/g, '');
     const country = asText(req.body?.country || req.body?.pays || 'TG', 2).toUpperCase();
     const password = asText(req.body?.password || req.body?.motDePasse, 100);
+    const telegramInitData = asText(req.body?.telegramInitData, 4096);
+    const telegramUser = telegramInitData ? verifyTelegramInitData(telegramInitData) : null;
+    if (telegramInitData && !telegramUser) return sendError(res, 401, 'Session Telegram invalide ou expiree');
 
     if (!nom || !prenom) return sendError(res, 400, 'Nom et prénom obligatoires');
     if (!/^\+[1-9]\d{7,14}$/.test(phone)) {
@@ -801,50 +830,70 @@ app.post(
     const displayName = `${prenom.trim()} ${nom.trim()}`;
     const passwordHash = hashPassword(password);
 
+    let userId: string;
+    let user: User;
     if (pool) {
       const existing = await query<{ id: string; status: string }>('SELECT id,status FROM users WHERE phone=$1', [phone]);
+      if (telegramUser) {
+        const linked = await query<{ id: string }>('SELECT id FROM users WHERE telegram_user_id=$1', [telegramUser.id]);
+        if (linked.rowCount && (!existing.rowCount || linked.rows[0].id !== existing.rows[0].id)) {
+          return sendError(res, 409, 'Ce compte Telegram est deja associe a un autre compte.');
+        }
+      }
       if (existing.rowCount && existing.rows[0].status === 'ACTIVE') {
-        return sendError(res, 409, 'Un compte actif existe déjà avec ce numéro de téléphone');
+        return sendError(res, 409, 'Un compte actif existe deja avec ce numero de telephone');
+      }
+      if (existing.rowCount && existing.rows[0].status !== 'PENDING_VERIFICATION') {
+        return sendError(res, 403, 'Ce compte est suspendu ou ferme');
       }
       if (existing.rowCount) {
+        userId = existing.rows[0].id;
         await query(
-          "UPDATE users SET country=$2, display_name=$3, password_hash=$4, status='PENDING_VERIFICATION', phone_verified_at=NULL, updated_at=now() WHERE id=$1",
-          [existing.rows[0].id, country, displayName, passwordHash]
+          "UPDATE users SET country=$2, display_name=$3, password_hash=$4, status='ACTIVE', phone_verified_at=NULL, telegram_user_id=COALESCE(telegram_user_id,$5), updated_at=now() WHERE id=$1",
+          [userId, country, displayName, passwordHash, telegramUser?.id || null]
         );
       } else {
+        userId = randomUUID();
         await query(
-          "INSERT INTO users(id, phone, country, display_name, password_hash, status, phone_verified_at) VALUES($1, $2, $3, $4, $5, 'PENDING_VERIFICATION', NULL)",
-          [randomUUID(), phone, country, displayName, passwordHash]
+          "INSERT INTO users(id, phone, country, display_name, password_hash, status, phone_verified_at, telegram_user_id) VALUES($1, $2, $3, $4, $5, 'ACTIVE', NULL, $6)",
+          [userId, phone, country, displayName, passwordHash, telegramUser?.id || null]
         );
       }
+      user = { id: userId, phone, displayName, country, status: 'ACTIVE' };
     } else {
       const existing = memoryUsers.get(phone);
       if (existing && existing.status === 'ACTIVE') {
-        return sendError(res, 409, 'Un compte actif existe déjà avec ce numéro de téléphone');
+        return sendError(res, 409, 'Un compte actif existe deja avec ce numero de telephone');
       }
-      const userId = existing?.id || randomUUID();
-      const user: User = {
+      if (existing && existing.status !== 'PENDING_VERIFICATION') {
+        return sendError(res, 403, 'Ce compte est suspendu ou ferme');
+      }
+      userId = existing?.id || randomUUID();
+      user = {
         id: userId,
         phone,
         displayName,
         country,
-        status: 'PENDING_VERIFICATION',
+        status: 'ACTIVE',
         passwordHash,
       };
+      if (telegramUser) {
+        const telegramKey = 'tg:' + telegramUser.id;
+        const linked = memoryUsers.get(telegramKey);
+        if (linked && linked.id !== userId) return sendError(res, 409, 'Ce compte Telegram est deja associe a un autre compte.');
+        memoryUsers.set(telegramKey, user);
+      }
       memoryUsers.set(phone, user);
       memoryUsers.set(userId, user);
     }
 
-    try {
-      const otp = await dispatchOtpChallenge(phone, 'register');
-      res.status(202).json({
-        verificationRequired: true,
-        destination: phone,
-        ...otp,
-      });
-    } catch (err: any) {
-      return sendError(res, err?.statusCode || 503, err?.message || 'Erreur lors de l’envoi du code OTP');
-    }
+    const tokens = await issueSessionTokens(userId, req.ip, false);
+    res.status(201).json({
+      ...tokens,
+      tokenType: 'Bearer',
+      user: { id: user.id, phone: user.phone, email: user.email, displayName: user.displayName, country: user.country, status: user.status },
+      phoneVerified: false,
+    });
   })
 );
 
@@ -869,7 +918,7 @@ app.post(
         attempts: number;
         expires_at: Date;
       }>(
-        'SELECT id,code_hash,purpose,attempts,expires_at FROM otp_challenges WHERE destination=$1 AND consumed_at IS NULL ORDER BY created_at DESC LIMIT 1',
+        "SELECT id,code_hash,purpose,attempts,expires_at FROM otp_challenges WHERE destination=$1 AND purpose IN ('login','register','recovery') AND consumed_at IS NULL ORDER BY created_at DESC LIMIT 1",
         [destination]
       );
       if (!challenge.rowCount) return sendError(res, 400, 'Code invalide ou expiré');
@@ -955,7 +1004,7 @@ app.post(
       ]);
     } else {
       const ch = memoryOtp.get(destination);
-      if (!ch || ch.expires < Date.now() || ch.attempts >= 5 || ch.code !== code) {
+      if (!ch || !['login', 'register', 'recovery'].includes(ch.purpose) || ch.expires < Date.now() || ch.attempts >= 5 || ch.code !== code) {
         if (ch) ch.attempts++;
         return sendError(res, 400, 'Code invalide ou expiré');
       }
@@ -1052,6 +1101,10 @@ app.post(
       }
 
       const u = r.rows[0];
+      if (u.status === 'PENDING_VERIFICATION' && u.phone && u.password_hash) {
+        await query("UPDATE users SET status='ACTIVE',updated_at=now() WHERE id=$1", [u.id]);
+        u.status = 'ACTIVE';
+      }
       if (u.status === 'PENDING_VERIFICATION') {
         return sendError(res, 403, 'Compte non vérifié. Validez votre code OTP reçu lors de l’inscription.', {
           verificationRequired: true,
@@ -1100,6 +1153,9 @@ app.post(
       const memoryAccount = memoryUsers.get(identifier);
       if (!memoryAccount || !memoryAccount.passwordHash || !verifyPassword(password, memoryAccount.passwordHash)) {
         return sendError(res, 401, 'Identifiants incorrects');
+      }
+      if (memoryAccount.status === 'PENDING_VERIFICATION' && memoryAccount.phone && memoryAccount.passwordHash) {
+        memoryAccount.status = 'ACTIVE';
       }
       if (memoryAccount.status === 'PENDING_VERIFICATION') {
         return sendError(res, 403, 'Compte non vérifié. Validez votre code OTP.', {
@@ -1213,6 +1269,115 @@ app.post(
   })
 );
 
+app.post(
+  '/v1/me/email/request',
+  authRateLimit,
+  auth,
+  asyncRoute(async (req, res) => {
+    const email = asText(req.body?.email, 254).toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return sendError(res, 400, 'Adresse e-mail invalide');
+
+    if (pool) {
+      const current = await query<{ email: string | null; email_verified_at: Date | null }>(
+        'SELECT email,email_verified_at FROM users WHERE id=$1', [req.user!.id]
+      );
+      if (!current.rowCount) return sendError(res, 404, 'Compte introuvable');
+      if (current.rows[0].email?.toLowerCase() === email && current.rows[0].email_verified_at) {
+        return sendError(res, 409, 'Cette adresse e-mail est déjà vérifiée');
+      }
+      const occupied = await query<{ id: string }>(
+        'SELECT id FROM users WHERE id<>$2 AND (lower(email)=lower($1) OR lower(pending_email)=lower($1)) LIMIT 1',
+        [email, req.user!.id]
+      );
+      if (occupied.rowCount) return sendError(res, 409, 'Cette adresse e-mail est déjà associée à un compte');
+      try {
+        await query('UPDATE users SET pending_email=$2,updated_at=now() WHERE id=$1', [req.user!.id, email]);
+      } catch (error) {
+        if ((error as { code?: string })?.code === '23505') return sendError(res, 409, 'Cette adresse e-mail est déjà associée à un compte');
+        throw error;
+      }
+    } else {
+      const user = memoryUsers.get(req.user!.id);
+      if (!user) return sendError(res, 404, 'Compte introuvable');
+      if (user.email?.toLowerCase() === email && user.emailVerifiedAt) return sendError(res, 409, 'Cette adresse e-mail est déjà vérifiée');
+      const occupied = [...new Set(memoryUsers.values())].some(other =>
+        other.id !== user.id && (other.email?.toLowerCase() === email || other.pendingEmail?.toLowerCase() === email)
+      );
+      if (occupied) return sendError(res, 409, 'Cette adresse e-mail est déjà associée à un compte');
+      user.pendingEmail = email;
+    }
+
+    try {
+      const challenge = await dispatchOtpChallenge(email, 'email-verification');
+      res.status(202).json({ email, verificationRequired: true, ...challenge });
+    } catch (error: any) {
+      return sendError(res, error?.statusCode || 503, error?.message || 'Envoi du code e-mail impossible');
+    }
+  })
+);
+
+app.post(
+  '/v1/me/email/verify',
+  authRateLimit,
+  auth,
+  asyncRoute(async (req, res) => {
+    const email = asText(req.body?.email, 254).toLowerCase();
+    const code = asText(req.body?.code, 6);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !/^\d{6}$/.test(code)) {
+      return sendError(res, 400, 'Adresse e-mail ou code invalide');
+    }
+
+    if (pool) {
+      const pending = await query<{ pending_email: string | null }>(
+        'SELECT pending_email FROM users WHERE id=$1', [req.user!.id]
+      );
+      if (!pending.rowCount || pending.rows[0].pending_email?.toLowerCase() !== email) {
+        return sendError(res, 409, 'Demandez d’abord un code pour cette adresse e-mail');
+      }
+      const challenge = await query<{ id: string; code_hash: string; attempts: number; expires_at: Date }>(
+        "SELECT id,code_hash,attempts,expires_at FROM otp_challenges WHERE destination=$1 AND purpose='email-verification' AND consumed_at IS NULL ORDER BY created_at DESC LIMIT 1",
+        [email]
+      );
+      if (!challenge.rowCount) return sendError(res, 400, 'Code invalide ou expiré');
+      const row = challenge.rows[0];
+      if (row.expires_at.getTime() <= Date.now() || row.attempts >= 5 || row.code_hash !== hashOtp(email, 'email-verification', code)) {
+        await query('UPDATE otp_challenges SET attempts=attempts+1 WHERE id=$1', [row.id]);
+        return sendError(res, 400, 'Code invalide ou expiré');
+      }
+      try {
+        await transaction(async client => {
+          await client.query('UPDATE otp_challenges SET consumed_at=now() WHERE id=$1', [row.id]);
+          const updated = await client.query(
+            'UPDATE users SET email=pending_email,email_verified_at=now(),pending_email=NULL,updated_at=now() WHERE id=$1 AND lower(pending_email)=lower($2) RETURNING id',
+            [req.user!.id, email]
+          );
+          if (!updated.rowCount) throw new Error('Adresse e-mail en attente introuvable');
+          await client.query(
+            "INSERT INTO audit_logs(id,actor_id,action,resource_type,resource_id,correlation_id) VALUES($1,$2,'EMAIL_VERIFIED','user',$2::text,$3)",
+            [randomUUID(), req.user!.id, req.correlationId]
+          );
+        });
+      } catch (error) {
+        if ((error as { code?: string })?.code === '23505') return sendError(res, 409, 'Cette adresse e-mail est déjà associée à un compte');
+        throw error;
+      }
+    } else {
+      const user = memoryUsers.get(req.user!.id);
+      const challenge = memoryOtp.get(email);
+      if (!user || user.pendingEmail?.toLowerCase() !== email) return sendError(res, 409, 'Demandez d’abord un code pour cette adresse e-mail');
+      if (!challenge || challenge.purpose !== 'email-verification' || challenge.expires <= Date.now() || challenge.attempts >= 5 || challenge.code !== code) {
+        if (challenge) challenge.attempts++;
+        return sendError(res, 400, 'Code invalide ou expiré');
+      }
+      memoryOtp.delete(email);
+      user.email = email;
+      user.pendingEmail = undefined;
+      user.emailVerifiedAt = Date.now();
+    }
+    res.json({ verified: true, email });
+  })
+);
+
 app.get(
   '/v1/me',
   auth,
@@ -1224,23 +1389,29 @@ app.get(
         user: {
           id: req.user!.id,
           email: req.user!.email,
+          pending_email: u?.pendingEmail,
+          email_verified: !!u?.emailVerifiedAt,
           phone: req.user!.phone,
           display_name: u?.displayName,
           country: req.user!.country,
         },
         mfaEnabled: !!u?.mfaEnabled,
+        emailVerified: !!u?.emailVerifiedAt,
+        pendingEmail: u?.pendingEmail || null,
         roles,
         isInternal: roles.some(r => r !== 'client'),
       });
     }
     const [uRes, rolesRes] = await Promise.all([
-      query('SELECT id,email,phone,display_name,country,mfa_enabled,created_at FROM users WHERE id=$1', [req.user!.id]),
+      query('SELECT id,email,email_verified_at,pending_email,phone,display_name,country,mfa_enabled,created_at FROM users WHERE id=$1', [req.user!.id]),
       query<{ role: string }>('SELECT role FROM user_roles WHERE user_id=$1 AND revoked_at IS NULL', [req.user!.id]),
     ]);
     const roles = rolesRes.rows.map(r => r.role);
     res.json({
       user: uRes.rows[0],
       mfaEnabled: !!uRes.rows[0]?.mfa_enabled,
+      emailVerified: !!uRes.rows[0]?.email_verified_at,
+      pendingEmail: uRes.rows[0]?.pending_email || null,
       roles,
       isInternal: roles.some(r => r !== 'client'),
     });
@@ -1407,69 +1578,32 @@ app.post(
   authRateLimit,
   asyncRoute(async (req, res) => {
     const initData = asText(req.body?.initData, 4096);
-    const botToken = process.env.TELEGRAM_BOT_TOKEN;
-    if (!botToken || !initData) return sendError(res, 503, 'Authentification Telegram non configurée');
-
-    const params = new URLSearchParams(initData);
-    const hash = params.get('hash');
-    const authDate = Number(params.get('auth_date'));
-    if (!hash || !authDate || Math.abs(Date.now() / 1000 - authDate) > 300) {
-      return sendError(res, 401, 'Données Telegram expirées');
-    }
-
-    const check = [...params.entries()]
-      .filter(([k]) => k !== 'hash')
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([k, v]) => `${k}=${v}`)
-      .join('\n');
-
-    // Telegram specification: secret_key = HMAC-SHA256(key="WebAppData", data=bot_token)
-    const secret = createHmac('sha256', 'WebAppData').update(botToken).digest();
-    const expected = createHmac('sha256', secret).update(check).digest();
-    let actual: Buffer;
-    try {
-      actual = Buffer.from(hash, 'hex');
-    } catch {
-      return sendError(res, 401, 'Signature Telegram invalide');
-    }
-    if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) {
-      return sendError(res, 401, 'Signature Telegram invalide');
-    }
-
-    const telegramUser = JSON.parse(params.get('user') || '{}') as { id?: number; first_name?: string };
-    if (!telegramUser.id) return sendError(res, 401, 'Identité Telegram absente');
+    if (!process.env.TELEGRAM_BOT_TOKEN || !initData) return sendError(res, 503, 'Authentification Telegram non configur?e');
+    const telegramUser = verifyTelegramInitData(initData);
+    if (!telegramUser) return sendError(res, 401, 'Donn?es Telegram invalides ou expir?es');
 
     let userId: string;
+    let accountEmail: string | null = null;
+    let emailVerified = false;
     if (pool) {
-      userId = (
-        await query<{ id: string }>(
-          `INSERT INTO users(id,telegram_user_id,display_name,country,status)
-           VALUES($1,$2,$3,'TG','ACTIVE')
-           ON CONFLICT(telegram_user_id) DO UPDATE SET updated_at=now()
-           RETURNING id`,
-          [randomUUID(), String(telegramUser.id), asText(telegramUser.first_name, 100)]
-        )
-      ).rows[0].id;
+      const account = await query<{ id: string; email: string | null; email_verified_at: Date | null }>(
+        "SELECT id,email,email_verified_at FROM users WHERE telegram_user_id=$1 AND status='ACTIVE'",
+        [telegramUser.id]
+      );
+      if (!account.rowCount) return sendError(res, 404, 'Creez d'abord votre compte avec le formulaire d'inscription.', { code: 'TELEGRAM_REGISTRATION_REQUIRED' });
+      userId = account.rows[0].id;
+      accountEmail = account.rows[0].email;
+      emailVerified = !!account.rows[0].email_verified_at;
     } else {
-      const key = `tg:${telegramUser.id}`;
-      const existing = memoryUsers.get(key);
-      if (existing) {
-        userId = existing.id;
-      } else {
-        userId = randomUUID();
-        const u: User = {
-          id: userId,
-          displayName: asText(telegramUser.first_name, 100),
-          country: 'TG',
-          status: 'ACTIVE',
-        };
-        memoryUsers.set(key, u);
-        memoryUsers.set(userId, u);
-      }
+      const linked = memoryUsers.get('tg:' + telegramUser.id);
+      if (!linked || linked.status !== 'ACTIVE') return sendError(res, 404, 'Creez d'abord votre compte avec le formulaire d'inscription.', { code: 'TELEGRAM_REGISTRATION_REQUIRED' });
+      userId = linked.id;
+      accountEmail = linked.email || null;
+      emailVerified = !!linked.emailVerifiedAt;
     }
 
     const tokens = await issueSessionTokens(userId, req.ip, false);
-    res.json({ ...tokens, tokenType: 'Bearer', user: { id: userId, telegram: true } });
+    res.json({ ...tokens, tokenType: 'Bearer', user: { id: userId, email: accountEmail, emailVerified, telegram: true } });
   })
 );
 
@@ -2852,6 +2986,12 @@ app.get(
 
 app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
   console.error({ message: err instanceof Error ? err.message : 'unknown', correlationId: req.correlationId });
+  const databaseErrorCode = typeof err === 'object' && err !== null && 'code' in err
+    ? String((err as { code?: unknown }).code)
+    : '';
+  if ((req.path === '/v1/telegram/auth' || req.path.startsWith('/v1/me/email/')) && ['42703', '42P01'].includes(databaseErrorCode)) {
+    return sendError(res, 503, 'Base de données incomplète pour les comptes Telegram/e-mail. Exécutez toutes les migrations avec npm run migrate.', { code: 'DATABASE_MIGRATION_REQUIRED' });
+  }
   if (err instanceof Error && (err.message === 'Devis absent ou expiré' || err.message === 'Ordre introuvable')) {
     return sendError(res, 404, err.message);
   }

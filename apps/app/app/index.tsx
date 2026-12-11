@@ -160,6 +160,13 @@ export default function Home() {
   // Account & Security
   const [kycStatus, setKycStatus] = useState('NOT_SUBMITTED');
   const [kycCase, setKycCase] = useState<KycCase | null>(null);
+  const [accountEmail, setAccountEmail] = useState('');
+  const [pendingEmail, setPendingEmail] = useState('');
+  const [emailInput, setEmailInput] = useState('');
+  const [emailCode, setEmailCode] = useState('');
+  const [emailVerified, setEmailVerified] = useState(false);
+  const [emailBusy, setEmailBusy] = useState(false);
+  const [emailNotice, setEmailNotice] = useState('');
   const [mfaEnabled, setMfaEnabled] = useState(false);
   const [mfaSecret, setMfaSecret] = useState('');
   const [mfaCode, setMfaCode] = useState('');
@@ -224,6 +231,51 @@ export default function Home() {
     },
     [token]
   );
+
+  async function requestEmailVerification() {
+    setEmailBusy(true);
+    setEmailNotice('');
+    try {
+      const response = await authFetch('/v1/me/email/request', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: emailInput.trim() }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Envoi du code impossible');
+      setPendingEmail(data.email);
+      setEmailCode('');
+      setEmailNotice(data.devCode ? `Code de développement : ${data.devCode}` : `Un code a été envoyé à ${data.email}.`);
+    } catch (e) {
+      setEmailNotice(e instanceof Error ? e.message : 'Envoi du code impossible');
+    } finally {
+      setEmailBusy(false);
+    }
+  }
+
+  async function verifyAccountEmail() {
+    setEmailBusy(true);
+    setEmailNotice('');
+    try {
+      const response = await authFetch('/v1/me/email/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: pendingEmail, code: emailCode.trim() }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Vérification impossible');
+      setAccountEmail(data.email);
+      setEmailInput(data.email);
+      setPendingEmail('');
+      setEmailCode('');
+      setEmailVerified(true);
+      setEmailNotice('Adresse e-mail vérifiée.');
+    } catch (e) {
+      setEmailNotice(e instanceof Error ? e.message : 'Vérification impossible');
+    } finally {
+      setEmailBusy(false);
+    }
+  }
 
   const amountNumber = useMemo(
     () => Math.max(0, Number(amountFiat.replace(/\s+/g, '').replace(',', '.')) || 0),
@@ -339,12 +391,29 @@ export default function Home() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ initData: telegram.initData }),
     })
-      .then(r => (r.ok ? r.json() : Promise.reject()))
+      .then(async response => {
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          if (response.status === 404 && data.code === 'TELEGRAM_REGISTRATION_REQUIRED') {
+            router.replace('/register');
+            return null;
+          }
+          const reference = data.correlationId ? ` (réf. ${data.correlationId})` : '';
+          throw new Error(`${data.error || 'Authentification Telegram indisponible'}${reference}`);
+        }
+        return data;
+      })
       .then(async d => {
+        if (!d) return;
         await saveSessionTokens(d.accessToken, d.refreshToken || null);
         setToken(d.accessToken);
       })
-      .catch(() => setNotice({ text: 'Authentification Telegram indisponible', type: 'error' }));
+      .catch(e => setNotice({
+        text: e instanceof TypeError && /fetch/i.test(e.message)
+          ? `API Telegram injoignable. Vérifiez le service et les migrations. (${API})`
+          : e instanceof Error ? e.message : 'Authentification Telegram indisponible',
+        type: 'error',
+      }));
   }, [telegram.initData]);
 
   // Fetch /v1/me profile & internal role check whenever token changes
@@ -353,6 +422,10 @@ export default function Home() {
       setIsInternal(false);
       setUserDisplayName(null);
       setMfaEnabled(false);
+      setAccountEmail('');
+      setEmailInput('');
+      setPendingEmail('');
+      setEmailVerified(false);
       return;
     }
     let cancelled = false;
@@ -363,6 +436,10 @@ export default function Home() {
         setMfaEnabled(!!d.mfaEnabled);
         setIsInternal(!!d.isInternal);
         setUserDisplayName(d.user?.display_name || d.user?.phone || d.user?.email || null);
+        setAccountEmail(d.user?.email || '');
+        setEmailInput(d.pendingEmail || d.user?.email || '');
+        setPendingEmail(d.pendingEmail || '');
+        setEmailVerified(!!d.emailVerified);
       })
       .catch(() => {});
     return () => {
@@ -1278,6 +1355,63 @@ export default function Home() {
                     </View>
                   )}
                 </View>
+
+                {token && (
+                  <View style={s.settingsSection}>
+                    <Text style={s.settingsSectionTitle}>Adresse e-mail</Text>
+                    <View style={s.settingsCard}>
+                      <Text style={s.settingsRowDesc}>
+                        Aucun numéro de téléphone n’est nécessaire pour un compte créé avec Telegram. Ajoutez un e-mail et confirmez le code reçu.
+                      </Text>
+                      <TextInput
+                        value={emailInput}
+                        onChangeText={setEmailInput}
+                        keyboardType="email-address"
+                        autoCapitalize="none"
+                        autoComplete="email"
+                        placeholder="nom@exemple.com"
+                        placeholderTextColor={C.mutedLight}
+                        accessibilityLabel="Adresse e-mail du compte"
+                        style={[s.addressInput, { marginTop: 12 }]}
+                      />
+                      {!!accountEmail && (
+                        <Text style={{ color: emailVerified ? C.green : C.gold, fontSize: 12, fontWeight: '800', marginTop: 7 }}>
+                          {emailVerified ? 'Adresse actuelle vérifiée' : 'Adresse actuelle non vérifiée'} : {accountEmail}
+                        </Text>
+                      )}
+                      <Pressable
+                        disabled={emailBusy || !emailInput.trim() || (emailVerified && emailInput.trim().toLowerCase() === accountEmail.toLowerCase())}
+                        onPress={() => void requestEmailVerification()}
+                        style={[s.primaryButton, { alignSelf: 'flex-start', marginTop: 10, opacity: emailBusy || !emailInput.trim() ? 0.55 : 1 }]}
+                      >
+                        {emailBusy ? <ActivityIndicator size="small" color={C.limeDark} /> : <Text style={s.primaryButtonText}>Envoyer le code de vérification</Text>}
+                      </Pressable>
+                      {!!pendingEmail && (
+                        <View style={{ marginTop: 12 }}>
+                          <Text style={{ fontSize: 12, color: C.muted }}>Code envoyé à {pendingEmail}</Text>
+                          <TextInput
+                            value={emailCode}
+                            onChangeText={value => setEmailCode(value.replace(/\D/g, '').slice(0, 6))}
+                            keyboardType="number-pad"
+                            maxLength={6}
+                            placeholder="Code à 6 chiffres"
+                            placeholderTextColor={C.mutedLight}
+                            accessibilityLabel="Code de vérification e-mail"
+                            style={[s.addressInput, { marginTop: 8 }]}
+                          />
+                          <Pressable
+                            disabled={emailBusy || emailCode.length !== 6}
+                            onPress={() => void verifyAccountEmail()}
+                            style={[s.secondaryButton, { alignSelf: 'flex-start', marginTop: 8, opacity: emailBusy || emailCode.length !== 6 ? 0.55 : 1 }]}
+                          >
+                            <Text style={s.secondaryButtonText}>Vérifier l’e-mail</Text>
+                          </Pressable>
+                        </View>
+                      )}
+                      {!!emailNotice && <Text style={{ fontSize: 12, lineHeight: 17, color: emailNotice.includes('impossible') || emailNotice.includes('invalide') ? C.danger : C.green, marginTop: 8 }}>{emailNotice}</Text>}
+                    </View>
+                  </View>
+                )}
 
                 {/* Security Group */}
                 <View style={s.settingsSection}>
