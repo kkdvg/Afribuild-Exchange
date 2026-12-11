@@ -1,4 +1,5 @@
 const envUrl = process.env.EXPO_PUBLIC_API_URL?.trim();
+const productionApiUrl = 'https://afribuild-exchange.onrender.com';
 
 function resolveApiUrl(): string {
   if (envUrl) return envUrl.replace(/\/+$/, '');
@@ -8,7 +9,9 @@ function resolveApiUrl(): string {
   if (process.env.NODE_ENV !== 'production') {
     return 'http://localhost:4000';
   }
-  throw new Error('EXPO_PUBLIC_API_URL doit être configurée en production');
+  // Keep the public app and Telegram Mini App connected if the static host
+  // doesn't inject Expo's build-time environment variable.
+  return productionApiUrl;
 }
 
 export const API = resolveApiUrl();

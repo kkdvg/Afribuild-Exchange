@@ -16,6 +16,8 @@ export type Asset = {
 };
 
 export const EUR_TO_XOF_RATE = 655.957;
+export const USDT_BUY_RATE_XOF = 660;
+export const USDT_SELL_RATE_XOF = 587;
 
 export const ASSETS: Asset[] = [
   { symbol: 'USDT', name: 'Tether TRC-20', glyph: '₮', priceXof: 625, decimals: 6, displayDecimals: 2, network: 'TRON', badgeColor: '#26A17B', iconName: 'cash-outline', coingeckoId: 'tether' },
@@ -101,13 +103,19 @@ export function createQuote(
   amountFiat = Math.trunc(Math.max(0, amountFiat));
   const safeFeePercent = Math.max(0, Math.min(10, Number(feePercent) || 1.5));
   const unitPrice = Math.max(1, Math.round(livePriceXof || asset.priceXof));
-  const spreadPercent = 1.5;
+  const spreadPercent = asset.symbol === 'USDT' && kind === 'buy'
+    ? Number((((USDT_BUY_RATE_XOF / unitPrice) - 1) * 100).toFixed(2))
+    : 1.5;
   const spreadNumerator = kind === 'sell' ? 985n : 1015n;
-  const rate = Number(BigInt(unitPrice) * spreadNumerator) / 1000;
+  const rate = asset.symbol === 'USDT' && kind === 'buy'
+    ? USDT_BUY_RATE_XOF
+    : Number(BigInt(unitPrice) * spreadNumerator) / 1000;
   const feeBps = BigInt(Math.round(safeFeePercent * 100));
   const feeFiat = Number((BigInt(amountFiat) * feeBps) / 10000n);
   const netFiat = Math.max(0, amountFiat - feeFiat);
-  const units = (BigInt(netFiat) * (10n ** BigInt(asset.decimals)) * 1000n) / (BigInt(unitPrice) * spreadNumerator);
+  const units = asset.symbol === 'USDT' && kind === 'buy'
+    ? (BigInt(netFiat) * (10n ** BigInt(asset.decimals))) / BigInt(USDT_BUY_RATE_XOF)
+    : (BigInt(netFiat) * (10n ** BigInt(asset.decimals)) * 1000n) / (BigInt(unitPrice) * spreadNumerator);
   return {
     kind,
     amountFiat,
@@ -135,9 +143,14 @@ export function createSellQuote(
   if (input === null || input <= 0n) return null;
   const safeFeePercent = Math.max(0, Math.min(10, Number(feePercent) || 1.5));
   const unitPrice = Math.max(1, Math.round(livePriceXof || asset.priceXof));
-  const spreadPercent = 1.5;
-  const gross = (input * BigInt(unitPrice)) / (10n ** BigInt(asset.decimals));
-  const afterSpread = (gross * 985n) / 1000n;
+  const sellUsdtAtFixedRate = asset.symbol === 'USDT';
+  const spreadPercent = sellUsdtAtFixedRate
+    ? Number(((1 - USDT_SELL_RATE_XOF / unitPrice) * 100).toFixed(2))
+    : 1.5;
+  const gross = sellUsdtAtFixedRate
+    ? (input * BigInt(USDT_SELL_RATE_XOF)) / (10n ** BigInt(asset.decimals))
+    : (input * BigInt(unitPrice)) / (10n ** BigInt(asset.decimals));
+  const afterSpread = sellUsdtAtFixedRate ? gross : (gross * 985n) / 1000n;
   const feeBps = BigInt(Math.round(safeFeePercent * 100));
   const payoutFee = (afterSpread * feeBps) / 10000n;
   const net = afterSpread - payoutFee;
@@ -149,7 +162,7 @@ export function createSellQuote(
     asset: asset.symbol,
     inputAmount: input.toString(),
     estimatedFiat: Number(net),
-    indicativeRate: unitPrice * 0.985,
+    indicativeRate: sellUsdtAtFixedRate ? USDT_SELL_RATE_XOF : unitPrice * 0.985,
     spreadPercent,
     feePercent: safeFeePercent,
     feeFiat,

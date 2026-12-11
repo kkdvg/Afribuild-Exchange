@@ -629,6 +629,9 @@ async function getLiveMarketSnapshot(): Promise<MarketSnapshot> {
 
 app.get(
   '/v1/assets',
+  // Market quotes are public data; allow the hosted Telegram/Vercel webview
+  // to read this endpoint even when its preview origin is not in CORS_ORIGIN.
+  cors({ origin: '*' }),
   asyncRoute(async (_req, res) => {
     const market = await getLiveMarketSnapshot();
     const items = ASSETS.map(a => ({
