@@ -329,7 +329,7 @@ function verifyTotp(secret: string, code: string, now = Date.now()) {
   return false;
 }
 
-async function issueSessionTokens(userId: string, ip: string | undefined, mfaVerified: boolean) {
+async function issueSessionTokens(userId: string, ip: string | undefined, mfaVerified: boolean, client?: import('pg').PoolClient) {
   const sessionId = randomUUID();
   const nowSec = Math.floor(Date.now() / 1000);
   const accessExp = nowSec + ACCESS_TOKEN_TTL_SECONDS;
@@ -339,11 +339,18 @@ async function issueSessionTokens(userId: string, ip: string | undefined, mfaVer
   const refreshHash = sha(refreshToken);
 
   if (pool) {
-    await query(
-      `INSERT INTO user_sessions(id, user_id, token_hash, refresh_token_hash, ip_hash, mfa_verified_at, expires_at)
-       VALUES($1, $2, $3, $4, $5, CASE WHEN $6 THEN now() ELSE NULL END, to_timestamp($7))`,
-      [sessionId, userId, sha(accessToken), refreshHash, hashIp(ip), mfaVerified, refreshExp]
-    );
+    const insertSession = `INSERT INTO user_sessions(id, user_id, token_hash, refresh_token_hash, ip_hash, mfa_verified_at, expires_at)
+       VALUES($1, $2, $3, $4, $5, CASE WHEN $6 THEN now() ELSE NULL END, to_timestamp($7))`;
+    const params =
+      [sessionId, userId, sha(accessToken), refreshHash, hashIp(ip), mfaVerified, refreshExp] as const;
+    if (client) {
+      await client.query(insertSession, [...params]);
+    } else {
+      await query(
+        insertSession,
+        [...params]
+      );
+    }
   } else {
     memorySessions.set(sessionId, {
       id: sessionId,
@@ -832,34 +839,52 @@ app.post(
 
     let userId: string;
     let user: User;
+    let tokens: Awaited<ReturnType<typeof issueSessionTokens>>;
     if (pool) {
-      const existing = await query<{ id: string; status: string }>('SELECT id,status FROM users WHERE phone=$1', [phone]);
-      if (telegramUser) {
-        const linked = await query<{ id: string }>('SELECT id FROM users WHERE telegram_user_id=$1', [telegramUser.id]);
-        if (linked.rowCount && (!existing.rowCount || linked.rows[0].id !== existing.rows[0].id)) {
-          return sendError(res, 409, 'Ce compte Telegram est deja associe a un autre compte.');
+      try {
+        const result = await transaction(async client => {
+          const existing = await client.query<{ id: string; status: string }>(
+            'SELECT id,status FROM users WHERE phone=$1 FOR UPDATE', [phone]
+          );
+          if (telegramUser) {
+            const linked = await client.query<{ id: string }>(
+              'SELECT id FROM users WHERE telegram_user_id=$1', [telegramUser.id]
+            );
+            if (linked.rowCount && (!existing.rowCount || linked.rows[0].id !== existing.rows[0].id)) {
+              throw Object.assign(new Error('Ce compte Telegram est déjà associé à un autre compte.'), { statusCode: 409 });
+            }
+          }
+          if (existing.rowCount && existing.rows[0].status === 'ACTIVE') {
+            throw Object.assign(new Error('Un compte actif existe déjà avec ce numéro de téléphone'), { statusCode: 409 });
+          }
+          if (existing.rowCount && existing.rows[0].status !== 'PENDING_VERIFICATION') {
+            throw Object.assign(new Error('Ce compte est suspendu ou fermé'), { statusCode: 403 });
+          }
+          const id = existing.rowCount ? existing.rows[0].id : randomUUID();
+          if (existing.rowCount) {
+            await client.query(
+              "UPDATE users SET country=$2, display_name=$3, password_hash=$4, status='ACTIVE', phone_verified_at=NULL, telegram_user_id=COALESCE(telegram_user_id,$5), updated_at=now() WHERE id=$1",
+              [id, country, displayName, passwordHash, telegramUser?.id || null]
+            );
+          } else {
+            await client.query(
+              "INSERT INTO users(id, phone, country, display_name, password_hash, status, phone_verified_at, telegram_user_id) VALUES($1, $2, $3, $4, $5, 'ACTIVE', NULL, $6)",
+              [id, phone, country, displayName, passwordHash, telegramUser?.id || null]
+            );
+          }
+          const sessionTokens = await issueSessionTokens(id, req.ip, false, client);
+          return { id, sessionTokens };
+        });
+        userId = result.id;
+        tokens = result.sessionTokens;
+        user = { id: userId, phone, displayName, country, status: 'ACTIVE' };
+      } catch (err: any) {
+        if (err?.statusCode) return sendError(res, err.statusCode, err.message);
+        if (err?.code === '23505') {
+          return sendError(res, 409, 'Un compte existe déjà avec ce numéro ou ce compte Telegram.');
         }
+        throw err;
       }
-      if (existing.rowCount && existing.rows[0].status === 'ACTIVE') {
-        return sendError(res, 409, 'Un compte actif existe deja avec ce numero de telephone');
-      }
-      if (existing.rowCount && existing.rows[0].status !== 'PENDING_VERIFICATION') {
-        return sendError(res, 403, 'Ce compte est suspendu ou ferme');
-      }
-      if (existing.rowCount) {
-        userId = existing.rows[0].id;
-        await query(
-          "UPDATE users SET country=$2, display_name=$3, password_hash=$4, status='ACTIVE', phone_verified_at=NULL, telegram_user_id=COALESCE(telegram_user_id,$5), updated_at=now() WHERE id=$1",
-          [userId, country, displayName, passwordHash, telegramUser?.id || null]
-        );
-      } else {
-        userId = randomUUID();
-        await query(
-          "INSERT INTO users(id, phone, country, display_name, password_hash, status, phone_verified_at, telegram_user_id) VALUES($1, $2, $3, $4, $5, 'ACTIVE', NULL, $6)",
-          [userId, phone, country, displayName, passwordHash, telegramUser?.id || null]
-        );
-      }
-      user = { id: userId, phone, displayName, country, status: 'ACTIVE' };
     } else {
       const existing = memoryUsers.get(phone);
       if (existing && existing.status === 'ACTIVE') {
@@ -885,9 +910,9 @@ app.post(
       }
       memoryUsers.set(phone, user);
       memoryUsers.set(userId, user);
+      tokens = await issueSessionTokens(userId, req.ip, false);
     }
 
-    const tokens = await issueSessionTokens(userId, req.ip, false);
     res.status(201).json({
       ...tokens,
       tokenType: 'Bearer',
