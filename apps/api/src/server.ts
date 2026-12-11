@@ -3010,10 +3010,24 @@ app.get(
 );
 
 app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
-  console.error({ message: err instanceof Error ? err.message : 'unknown', correlationId: req.correlationId });
+  const pgError = typeof err === 'object' && err !== null
+    ? err as { code?: unknown; table?: unknown; column?: unknown; constraint?: unknown }
+    : undefined;
+  console.error({
+    message: err instanceof Error ? err.message : 'unknown',
+    code: pgError?.code,
+    table: pgError?.table,
+    column: pgError?.column,
+    constraint: pgError?.constraint,
+    path: req.path,
+    correlationId: req.correlationId,
+  });
   const databaseErrorCode = typeof err === 'object' && err !== null && 'code' in err
     ? String((err as { code?: unknown }).code)
     : '';
+  if (req.path === '/v1/auth/register' && ['42703', '42P01'].includes(databaseErrorCode)) {
+    return sendError(res, 503, 'Le schéma Supabase est incomplet. Exécutez les migrations SQL de l’API puis réessayez.', { code: 'DATABASE_MIGRATION_REQUIRED' });
+  }
   if ((req.path === '/v1/telegram/auth' || req.path.startsWith('/v1/me/email/')) && ['42703', '42P01'].includes(databaseErrorCode)) {
     return sendError(res, 503, 'Base de données incomplète pour les comptes Telegram/e-mail. Exécutez toutes les migrations avec npm run migrate.', { code: 'DATABASE_MIGRATION_REQUIRED' });
   }
