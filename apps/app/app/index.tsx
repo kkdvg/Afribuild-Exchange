@@ -12,12 +12,14 @@ import {
 } from 'react-native';
 import { Stack, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
+import * as Clipboard from 'expo-clipboard';
 import {
   ASSETS,
   PAYMENT_METHODS,
   createQuote,
   createSellQuote,
   formatCrypto,
+  formatUnits,
   formatXof,
   validateCryptoAddress,
   type Asset,
@@ -53,6 +55,17 @@ function formatUsd(value: number): string {
     minimumFractionDigits: 2,
     maximumFractionDigits: value < 1 ? 4 : 2,
   }).format(value);
+}
+
+function getSellAmountText(order: Record<string, any>, assets: Asset[]): string | null {
+  if (typeof order.crypto_send_amount === 'string' && order.crypto_send_amount) return order.crypto_send_amount;
+  const asset = assets.find(item => item.symbol === order.crypto_asset && item.network === order.crypto_network);
+  if (!asset || order.source_crypto_amount == null) return null;
+  try {
+    return formatUnits(String(order.source_crypto_amount), asset.decimals, asset.decimals);
+  } catch {
+    return null;
+  }
 }
 
 function getStatusBadgeStyle(status: string): { bg: string; fg: string; label: string } {
@@ -131,6 +144,8 @@ export default function Home() {
   const [authRequired, setAuthRequired] = useState(false);
   const [orders, setOrders] = useState<Record<string, any>[]>([]);
   const [selectedOrder, setSelectedOrder] = useState<Record<string, any> | null>(null);
+  const [copiedDepositAddressFor, setCopiedDepositAddressFor] = useState<string | null>(null);
+  const [depositCopyError, setDepositCopyError] = useState('');
   const [activityFilter, setActivityFilter] = useState<'all' | 'buy' | 'sell'>('all');
 
   // Settings Accordion State
@@ -157,6 +172,18 @@ export default function Home() {
   const isWide = width >= 900;
   const isCompactMobile = width < 430;
   const telegram = useTelegram();
+
+  async function copyDepositAddress(orderId: string, address: string) {
+    setDepositCopyError('');
+    try {
+      const copied = await Clipboard.setStringAsync(address);
+      if (Platform.OS === 'web' && !copied) throw new Error('Clipboard unavailable');
+      setCopiedDepositAddressFor(orderId);
+    } catch {
+      setCopiedDepositAddressFor(null);
+      setDepositCopyError('Impossible de copier. Sélectionnez puis copiez l’adresse manuellement.');
+    }
+  }
 
   const navItems: {
     tab: Tab;
@@ -1995,18 +2022,38 @@ export default function Home() {
                   </View>
                 )}
 
-                {/* Deposit Address (Only when real configured address exists, otherwise clear simulation message) */}
+                {/* Deposit address, exact amount and copy action for sell orders. */}
                 {selectedOrder.kind === 'sell' && (
                   <View style={s.depositCard}>
+                    <Text style={{ fontSize: 12, fontWeight: '800', color: C.muted }}>Réseau choisi : {String(selectedOrder.crypto_network || '—')}</Text>
+                    <Text style={{ fontSize: 12, fontWeight: '800', color: C.muted, marginTop: 8 }}>Montant exact à envoyer</Text>
+                    <Text style={{ fontSize: 22, fontWeight: '900', color: C.ink, marginTop: 2 }}>
+                      {getSellAmountText(selectedOrder, marketAssets) || '—'} {String(selectedOrder.crypto_asset || '')}
+                    </Text>
                     <Text style={s.depositTitle}>Dépôt crypto :</Text>
                     {selectedOrder.deposit_address ? (
+                      <>
                       <Text selectable style={s.depositAddress}>
                         {String(selectedOrder.deposit_address)}
                       </Text>
-                    ) : (
-                      <Text style={{ fontSize: 12, color: C.muted, marginTop: 4, lineHeight: 17 }}>
-                        {t.depositAddressNotice}
+                      <Pressable
+                        onPress={() => void copyDepositAddress(String(selectedOrder.id), String(selectedOrder.deposit_address))}
+                        accessibilityRole="button"
+                        style={[s.primaryButton, { alignSelf: 'flex-start', minHeight: 42, marginTop: 10, paddingHorizontal: 14 }]}
+                      >
+                        <Ionicons name={copiedDepositAddressFor === String(selectedOrder.id) ? 'checkmark' : 'copy-outline'} size={16} color={C.limeDark} />
+                        <Text style={s.primaryButtonText}>{copiedDepositAddressFor === String(selectedOrder.id) ? 'Adresse copiée' : 'Copier l’adresse'}</Text>
+                      </Pressable>
+                      {!!depositCopyError && <Text style={{ color: C.danger, fontSize: 11, marginTop: 6 }}>{depositCopyError}</Text>}
+                      <Text style={{ fontSize: 11, lineHeight: 16, color: C.muted, marginTop: 10 }}>
+                        Envoyez uniquement ce montant de {String(selectedOrder.crypto_asset)} sur le réseau {String(selectedOrder.crypto_network)} à cette adresse. Vérifiez le réseau avant l’envoi.
                       </Text>
+                      </>
+                    ) : (
+                      <>
+                        <Text style={{ fontSize: 12, color: C.muted, marginTop: 4, lineHeight: 17 }}>{t.depositAddressNotice}</Text>
+                        <Text style={{ fontSize: 12, color: C.danger, marginTop: 4, lineHeight: 17 }}>N’envoyez aucun fonds tant que l’adresse de dépôt n’est pas affichée.</Text>
+                      </>
                     )}
                   </View>
                 )}

@@ -92,7 +92,13 @@ export default function RegisterScreen() {
         router.replace('/login');
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Impossible de créer le compte');
+      setError(
+        e instanceof TypeError && /fetch/i.test(e.message)
+          ? `Le serveur d’inscription est injoignable. Vérifiez votre connexion et réessayez. (API : ${API})`
+          : e instanceof Error
+          ? e.message
+          : 'Impossible de créer le compte'
+      );
     } finally {
       setBusy(false);
     }

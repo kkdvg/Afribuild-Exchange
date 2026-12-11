@@ -66,6 +66,19 @@ const allowedCorsOrigins = (process.env.CORS_ORIGIN || '')
   .map(s => s.trim())
   .filter(Boolean);
 
+function isHostedAppOrigin(origin?: string): boolean {
+  if (!origin) return true;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === 'web.telegram.org' || host === 'webk.telegram.org' ||
+      host.endsWith('.vercel.app') || host.endsWith('.netlify.app');
+  } catch {
+    return false;
+  }
+}
+
 if (isProduction && !allowedCorsOrigins.length) {
   console.warn('[SECURITY WARNING] CORS_ORIGIN est vide en production : toutes les requêtes navigateur cross-origin seront bloquées.');
 }
@@ -92,7 +105,12 @@ const authRateLimit = rateLimit({
 });
 app.use(
   cors({
-    origin: allowedCorsOrigins.length ? allowedCorsOrigins : (isProduction ? false : true),
+    origin: (origin, callback) => {
+      const explicitlyAllowed = !origin || allowedCorsOrigins.includes(origin);
+      const hostedAppAllowed = isProduction && isHostedAppOrigin(origin);
+      const developmentAllowed = !isProduction;
+      callback(null, explicitlyAllowed || hostedAppAllowed || developmentAllowed ? true : false);
+    },
     credentials: true,
   })
 );
@@ -1649,6 +1667,9 @@ app.post(
       ? asText(process.env[`DEPOSIT_ADDRESS_${symbol}_${networkSuffix}`], 160) ||
         (orderAsset.network === 'TRON' ? asText(process.env[`DEPOSIT_ADDRESS_${symbol}`], 160) : null) || null
       : null;
+    if (kind === 'sell' && realOpsEnabled && !configuredDeposit) {
+      return sendError(res, 503, `Adresse de dépôt ${symbol} sur ${orderAsset?.network || 'ce réseau'} non configurée`);
+    }
 
     const method = PAYMENT_METHODS.find(m => m.id === paymentMethod) || PAYMENT_METHODS[0];
     const initialStatus = kind === 'buy' ? 'AWAITING_PAYMENT' : 'AWAITING_CRYPTO';
@@ -1680,6 +1701,10 @@ app.post(
       if (quoteObj && quoteObj.network !== orderAsset?.network) {
         return sendError(res, 409, 'Le réseau du devis ne correspond pas au réseau choisi');
       }
+      const sellUnits = kind === 'sell' && orderAsset ? parseUnits(cryptoAmount, orderAsset.decimals)?.toString() : null;
+      if (quoteObj && kind === 'sell' && quoteObj.inputUnits !== sellUnits) {
+        return sendError(res, 409, 'Le montant du devis ne correspond pas au montant à vendre');
+      }
       const order = {
         id,
         kind,
@@ -1690,6 +1715,8 @@ app.post(
         crypto_amount: quoteObj?.estimatedAssetUnits || cryptoAmount,
         crypto_asset: symbol,
         crypto_network: orderAsset?.network,
+        source_crypto_amount: sellUnits,
+        crypto_send_amount: kind === 'sell' ? cryptoAmount : null,
         asset: symbol,
         paymentMethod: method.id,
         payoutPhone: payoutPhone || null,
@@ -1735,7 +1762,7 @@ app.post(
       const fiatAmount = String(quote.fiat_amount);
       const sourceUnits = kind === 'buy' ? null : units;
       const created = await client.query(
-        'INSERT INTO orders(id,user_id,quote_id,kind,country,channel,status,mode,fiat_amount,crypto_asset,crypto_network,crypto_amount,source_crypto_amount,target_asset,receive_address,receive_memo,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,NULL,$14,$15,$16) RETURNING *',
+        'INSERT INTO orders(id,user_id,quote_id,kind,country,channel,status,mode,fiat_amount,crypto_asset,crypto_network,crypto_amount,source_crypto_amount,target_asset,receive_address,receive_memo,deposit_address,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,NULL,$14,$15,$16,$17) RETURNING *',
         [
           id,
           req.user!.id,
@@ -1752,6 +1779,7 @@ app.post(
           sourceUnits,
           asText(address, 160) || null,
           cleanMemo,
+          configuredDeposit,
           quote.expires_at,
         ]
       );
@@ -1768,6 +1796,7 @@ app.post(
       const resultOrder = {
         ...created.rows[0],
         deposit_address: configuredDeposit,
+        crypto_send_amount: kind === 'sell' ? cryptoAmount : null,
         payment_instructions: paymentInstructions,
       };
       await client.query('INSERT INTO idempotency_keys(key,user_id,request_hash,response) VALUES($1,$2,$3,$4)', [
@@ -1794,7 +1823,7 @@ app.get(
     }
     const limit = Math.max(1, Math.min(100, Number(req.query.limit) || 20));
     const r = await query(
-      'SELECT id,kind,status,mode,fiat_currency,fiat_amount,crypto_asset,crypto_network,target_asset,crypto_amount,receive_address,receive_memo,created_at,updated_at FROM orders WHERE user_id=$1 ORDER BY created_at DESC LIMIT $2',
+      'SELECT id,kind,status,mode,fiat_currency,fiat_amount,crypto_asset,crypto_network,target_asset,crypto_amount,source_crypto_amount,receive_address,receive_memo,deposit_address,created_at,updated_at FROM orders WHERE user_id=$1 ORDER BY created_at DESC LIMIT $2',
       [req.user!.id, limit]
     );
     res.json({ items: r.rows, nextCursor: null });

@@ -1,4 +1,11 @@
 -- TON's native coin has been renamed to Gram (GRAM); the network remains TON.
+INSERT INTO networks(id, name, enabled, confirmations)
+VALUES
+  ('bsc', 'BNB Smart Chain (BEP20)', false, 15),
+  ('ton', 'TON', false, 1),
+  ('solana', 'Solana', false, 32)
+ON CONFLICT(id) DO NOTHING;
+
 UPDATE assets
 SET symbol='GRAM', name='Gram'
 WHERE id='TON:ton' AND symbol='TON';
