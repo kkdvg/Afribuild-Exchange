@@ -1590,13 +1590,13 @@ app.post(
         "SELECT id,email,email_verified_at FROM users WHERE telegram_user_id=$1 AND status='ACTIVE'",
         [telegramUser.id]
       );
-      if (!account.rowCount) return sendError(res, 404, 'Creez d'abord votre compte avec le formulaire d'inscription.', { code: 'TELEGRAM_REGISTRATION_REQUIRED' });
+      if (!account.rowCount) return sendError(res, 404, "Creez d'abord votre compte avec le formulaire d'inscription.", { code: 'TELEGRAM_REGISTRATION_REQUIRED' });
       userId = account.rows[0].id;
       accountEmail = account.rows[0].email;
       emailVerified = !!account.rows[0].email_verified_at;
     } else {
       const linked = memoryUsers.get('tg:' + telegramUser.id);
-      if (!linked || linked.status !== 'ACTIVE') return sendError(res, 404, 'Creez d'abord votre compte avec le formulaire d'inscription.', { code: 'TELEGRAM_REGISTRATION_REQUIRED' });
+      if (!linked || linked.status !== 'ACTIVE') return sendError(res, 404, "Creez d'abord votre compte avec le formulaire d'inscription.", { code: 'TELEGRAM_REGISTRATION_REQUIRED' });
       userId = linked.id;
       accountEmail = linked.email || null;
       emailVerified = !!linked.emailVerifiedAt;
