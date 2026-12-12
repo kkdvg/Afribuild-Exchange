@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { ActivityIndicator, Image, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
 import { Link, Stack } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
@@ -6,8 +6,8 @@ import { AuthPanel, API, loadToken, refreshSessionToken } from '../src/AuthPanel
 import { C } from '../src/styles';
 import { useI18n } from '../src/i18n';
 
-type Section = 'Vue' | 'Ordres' | 'Conformité' | 'Risques' | 'Support' | 'Partenaires' | 'Trésorerie' | 'Audit';
-const sections: Section[] = ['Vue', 'Ordres', 'Conformité', 'Risques', 'Support', 'Partenaires', 'Trésorerie', 'Audit'];
+type Section = 'Vue' | 'Ordres' | 'Conformité' | 'Risques' | 'Support' | 'Partenaires' | 'Trésorerie' | 'Grand livre' | 'Campagnes' | 'Configuration' | 'Audit';
+const sections: Section[] = ['Vue', 'Ordres', 'Conformité', 'Risques', 'Support', 'Partenaires', 'Trésorerie', 'Grand livre', 'Campagnes', 'Configuration', 'Audit'];
 
 const endpoints: Record<Section, string> = {
   Vue: '/v1/admin/reports/summary',
@@ -17,10 +17,15 @@ const endpoints: Record<Section, string> = {
   Support: '/v1/admin/tickets',
   Partenaires: '/v1/admin/partners',
   Trésorerie: '/v1/admin/reconciliations',
+  'Grand livre': '/v1/admin/ledger/transactions',
+  Campagnes: '/v1/admin/campaigns',
+  Configuration: '/v1/admin/config-changes',
   Audit: '/v1/admin/audit',
 };
 
 const PAGE_SIZE = 25;
+const adminInput = { minHeight: 44, borderWidth: 1, borderColor: '#D6E3DD', borderRadius: 9, paddingHorizontal: 11, marginTop: 8, color: '#142A21', fontSize: 12 } as const;
+const adminLabel = { color: '#64756D', fontSize: 11, fontWeight: '800' as const, marginTop: 8 };
 type KycDocument = { id: string; documentType: string; mimeType: string; base64: string };
 type KycChecks = { documentReadable: boolean; identityMatches: boolean; selfieMatches: boolean; screeningCompleted: boolean };
 const emptyKycChecks: KycChecks = { documentReadable: false, identityMatches: false, selfieMatches: false, screeningCompleted: false };
@@ -40,6 +45,34 @@ export default function AdminPage() {
   const [kycDocuments, setKycDocuments] = useState<Record<string, KycDocument[]>>({});
   const [kycDocumentsLoading, setKycDocumentsLoading] = useState<string | null>(null);
   const [kycChecks, setKycChecks] = useState<Record<string, KycChecks>>({});
+  const [notice, setNotice] = useState('');
+  const [ticketMessages, setTicketMessages] = useState<Record<string, Record<string, unknown>[]>>({});
+  const [ticketDrafts, setTicketDrafts] = useState<Record<string, { message: string; internal: boolean }>>({});
+  const [reconciliationForm, setReconciliationForm] = useState({ source: '', periodStart: '', periodEnd: '', expected: '', actual: '', orderId: '' });
+  const [campaignForm, setCampaignForm] = useState({ name: '', country: 'TG', startsAt: '', endsAt: '', budget: '0' });
+  const [configForm, setConfigForm] = useState({ key: '', value: '', reason: '' });
+  const [partnerForm, setPartnerForm] = useState({ name: '', country: 'TG', services: '', assets: '' });
+  const [ledgerAccounts, setLedgerAccounts] = useState<Record<string, unknown>[]>([]);
+  const [ledgerForm, setLedgerForm] = useState({ currency: 'XOF', debitAccount: 'CASH_XOF', debit: '', creditAccount: 'PAYABLE_XOF', credit: '', reason: '', orderId: '' });
+
+  const adminApi = useCallback(async (path: string, init: RequestInit = {}) => {
+    if (!token) throw new Error('Session interne requise');
+    const run = (authToken: string) => fetch(`${API}${path}`, {
+      ...init,
+      headers: { 'Content-Type': 'application/json', ...init.headers, Authorization: `Bearer ${authToken}` },
+    });
+    let response = await run(token);
+    if (response.status === 401) {
+      const renewed = await refreshSessionToken();
+      if (renewed) {
+        setToken(renewed);
+        response = await run(renewed);
+      }
+    }
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || 'Action refusée');
+    return data as Record<string, any>;
+  }, [token]);
 
   useEffect(() => {
     void loadToken()
@@ -72,7 +105,11 @@ export default function AdminPage() {
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || 'Accès restreint au personnel habilité (MFA requise)');
       if (!cancel) {
-        const rows = d.items || d.orders || [];
+        const rows = section === 'Vue'
+          ? Object.entries(d).filter(([, value]) => Array.isArray(value)).flatMap(([group, values]) =>
+              (values as Record<string, unknown>[]).map(row => ({ ...row, dashboardGroup: group }))
+            )
+          : d.items || d.orders || [];
         setItems(Array.isArray(rows) ? rows : []);
       }
     };
@@ -92,6 +129,15 @@ export default function AdminPage() {
       cancel = true;
     };
   }, [token, section, offset, refresh]);
+
+  useEffect(() => {
+    if (!token || section !== 'Grand livre') return;
+    let cancelled = false;
+    void adminApi('/v1/admin/ledger/accounts')
+      .then(data => { if (!cancelled) setLedgerAccounts(Array.isArray(data.items) ? data.items : []); })
+      .catch(e => { if (!cancelled) setError(e instanceof Error ? e.message : 'Chargement des comptes impossible'); });
+    return () => { cancelled = true; };
+  }, [token, section, refresh, adminApi]);
 
   function decide(path: string, payload: Record<string, string | KycChecks>) {
     setPending({ path, payload });
@@ -124,20 +170,54 @@ export default function AdminPage() {
   async function confirmDecision() {
     if (!token || !pending || !reason.trim()) return;
     try {
-      const response = await fetch(`${API}${pending.path}`, {
+      await adminApi(pending.path, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ ...pending.payload, reason: reason.trim() }),
       });
-      const data = await response.json();
-      if (!response.ok) {
-        setError(data.error || 'Action refusée');
-        return;
-      }
       setPending(null);
+      setNotice('Décision enregistrée et journalisée.');
       setRefresh(v => v + 1);
-    } catch {
-      setError('Erreur de communication avec l’API');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Erreur de communication avec l’API');
+    }
+  }
+
+  async function submitAdminForm(path: string, payload: Record<string, unknown>, success: string) {
+    setError('');
+    setNotice('');
+    try {
+      await adminApi(path, { method: 'POST', body: JSON.stringify(payload) });
+      setNotice(success);
+      setRefresh(v => v + 1);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Action impossible');
+    }
+  }
+
+  async function loadTicketMessages(id: string) {
+    setError('');
+    try {
+      const data = await adminApi(`/v1/admin/tickets/${id}/messages`);
+      setTicketMessages(current => ({ ...current, [id]: Array.isArray(data.items) ? data.items : [] }));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Chargement des messages impossible');
+    }
+  }
+
+  async function sendTicketMessage(id: string) {
+    const draft = ticketDrafts[id];
+    if (!draft?.message.trim()) return;
+    setError('');
+    try {
+      await adminApi(`/v1/admin/tickets/${id}/messages`, {
+        method: 'POST',
+        body: JSON.stringify({ message: draft.message.trim(), internal: draft.internal }),
+      });
+      setTicketDrafts(current => ({ ...current, [id]: { message: '', internal: draft.internal } }));
+      setNotice(draft.internal ? 'Note interne enregistrée.' : 'Réponse enregistrée.');
+      await loadTicketMessages(id);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Envoi du message impossible');
     }
   }
 
@@ -344,14 +424,23 @@ export default function AdminPage() {
                 <Text style={{ fontSize: 13, color: '#B91C1C', fontWeight: '600' }}>{error}</Text>
               </View>
             )}
+            {!!notice && (
+              <View style={{ padding: 12, backgroundColor: '#ECFDF5', borderRadius: 12, marginBottom: 14, borderWidth: 1, borderColor: '#A7F3D0' }}>
+                <Text style={{ fontSize: 13, color: C.green, fontWeight: '700' }}>{notice}</Text>
+              </View>
+            )}
 
             {section === 'Vue' &&
               items.map((row, i) => (
                 <Card
                   key={i}
-                  title={String(row.status || row.kind || 'Statistique Synthétique')}
-                  subtitle={JSON.stringify(row, null, 2)}
-                />
+                  title={`${String(row.dashboardGroup || 'Synthèse')} · ${String(row.status || row.kind || 'Total')}`}
+                  subtitle={Object.entries(row).filter(([key]) => key !== 'dashboardGroup').map(([key, value]) => `${key}: ${String(value)}`).join(' · ')}
+                >
+                  {row.status === 'OPEN' && (
+                    <Action text="Clôturer le rapprochement" onPress={() => decide(`/v1/admin/reconciliations/${row.id}/resolve`, {})} />
+                  )}
+                </Card>
               ))}
 
             {section === 'Ordres' &&
@@ -365,29 +454,6 @@ export default function AdminPage() {
                     row.status
                   )} · Réf: ${String(row.id).slice(0, 14)}`}
                 >
-                  <View style={{ gap: 7, marginTop: 10 }}>
-                    {([
-                      ['documentReadable', 'Pièce lisible et complète'],
-                      ['identityMatches', 'Nom et date comparés à la pièce'],
-                      ['selfieMatches', 'Selfie comparé à la photo du document'],
-                      ['screeningCompleted', 'Contrôle PEP/sanctions effectué manuellement'],
-                    ] as const).map(([key, label]) => {
-                      const checks = kycChecks[String(row.id)] || emptyKycChecks;
-                      return (
-                        <Pressable
-                          key={key}
-                          onPress={() => setKycChecks(current => ({
-                            ...current,
-                            [String(row.id)]: { ...(current[String(row.id)] || emptyKycChecks), [key]: !checks[key] },
-                          }))}
-                          style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}
-                        >
-                          <Ionicons name={checks[key] ? 'checkbox' : 'square-outline'} size={19} color={checks[key] ? C.green : C.muted} />
-                          <Text style={{ color: C.ink, fontSize: 12 }}>{label}</Text>
-                        </Pressable>
-                      );
-                    })}
-                  </View>
                   <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
                     <Action
                       text="Valider l’ordre"
@@ -422,6 +488,31 @@ export default function AdminPage() {
                       ))}
                     </View>
                   )}
+                  <View style={{ gap: 7, marginTop: 12 }}>
+                    {([
+                      ['documentReadable', 'Pièce lisible et complète'],
+                      ['identityMatches', 'Nom et date comparés à la pièce'],
+                      ['selfieMatches', 'Selfie comparé à la photo du document'],
+                      ['screeningCompleted', 'Contrôle PEP/sanctions effectué manuellement'],
+                    ] as const).map(([key, label]) => {
+                      const checks = kycChecks[String(row.id)] || emptyKycChecks;
+                      return (
+                        <Pressable
+                          key={key}
+                          onPress={() => setKycChecks(current => ({
+                            ...current,
+                            [String(row.id)]: { ...(current[String(row.id)] || emptyKycChecks), [key]: !checks[key] },
+                          }))}
+                          accessibilityRole="checkbox"
+                          accessibilityState={{ checked: checks[key] }}
+                          style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}
+                        >
+                          <Ionicons name={checks[key] ? 'checkbox' : 'square-outline'} size={19} color={checks[key] ? C.green : C.muted} />
+                          <Text style={{ color: C.ink, fontSize: 12 }}>{label}</Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
                   <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
                     <Action
                       text="Mettre en revue"
@@ -467,12 +558,147 @@ export default function AdminPage() {
                 <Card
                   key={i}
                   title={`Ticket Support · Catégorie: ${String(row.category)} (${String(row.priority)})`}
-                  subtitle={`Ticket ID: ${String(row.id).slice(0, 14)} · Échéance SLA: ${String(
-                    row.sla_due_at || 'Standard'
-                  )} · Statut: ${String(row.status)}`}
-                />
+                  subtitle={`Ticket ID: ${String(row.id).slice(0, 14)} · Pays: ${String(row.country || '—')} · Ordre: ${String(row.order_id || '—')} · Échéance SLA: ${String(row.sla_due_at || 'Standard')} · Assigné: ${String(row.assigned_to || 'Personne')} · Statut: ${String(row.status)}`}
+                >
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                    <Action text="M’assigner et prendre" onPress={() => void submitAdminForm(`/v1/admin/tickets/${row.id}/assign`, { assignedTo: 'me', status: 'IN_PROGRESS' }, 'Ticket assigné à votre compte.')} />
+                    <Action text="Résoudre" onPress={() => void submitAdminForm(`/v1/admin/tickets/${row.id}/assign`, { assignedTo: 'me', status: 'RESOLVED' }, 'Ticket marqué comme résolu.')} />
+                    <Action text="Afficher les messages" onPress={() => void loadTicketMessages(String(row.id))} />
+                  </View>
+                  {!!ticketMessages[String(row.id)] && (
+                    <View style={{ gap: 8, marginTop: 12 }}>
+                      {ticketMessages[String(row.id)].length === 0 ? <Text style={{ color: C.muted, fontSize: 12 }}>Aucun message.</Text> : ticketMessages[String(row.id)].map(message => (
+                        <View key={String(message.id)} style={{ backgroundColor: message.internal_note ? '#FEF3C7' : C.pale, borderRadius: 9, padding: 10 }}>
+                          <Text style={{ fontSize: 10, fontWeight: '800', color: C.muted }}>{String(message.author_name || 'Compte fermé')} · {String(message.created_at)}{message.internal_note ? ' · NOTE INTERNE' : ''}</Text>
+                          <Text selectable style={{ fontSize: 12, color: C.ink, marginTop: 4 }}>{String(message.body)}</Text>
+                        </View>
+                      ))}
+                    </View>
+                  )}
+                  <TextInput
+                    value={ticketDrafts[String(row.id)]?.message || ''}
+                    onChangeText={message => setTicketDrafts(current => ({ ...current, [String(row.id)]: { message, internal: current[String(row.id)]?.internal || false } }))}
+                    multiline
+                    placeholder="Réponse au client ou note interne"
+                    placeholderTextColor={C.muted}
+                    style={{ minHeight: 72, borderWidth: 1, borderColor: C.line, borderRadius: 10, padding: 10, marginTop: 10, color: C.ink }}
+                  />
+                  <Pressable
+                    onPress={() => setTicketDrafts(current => ({ ...current, [String(row.id)]: { message: current[String(row.id)]?.message || '', internal: !(current[String(row.id)]?.internal || false) } }))}
+                    accessibilityRole="checkbox"
+                    accessibilityState={{ checked: ticketDrafts[String(row.id)]?.internal || false }}
+                    style={{ flexDirection: 'row', alignItems: 'center', gap: 7, marginTop: 8 }}
+                  >
+                    <Ionicons name={ticketDrafts[String(row.id)]?.internal ? 'checkbox' : 'square-outline'} size={18} color={C.green} />
+                    <Text style={{ fontSize: 12, color: C.muted }}>Note interne, non visible par le client</Text>
+                  </Pressable>
+                  <Action text="Envoyer le message" disabled={!ticketDrafts[String(row.id)]?.message.trim()} onPress={() => void sendTicketMessage(String(row.id))} />
+                </Card>
               ))}
 
+            {section === 'Trésorerie' && (
+              <Card title="Créer un rapprochement" subtitle="Saisissez les montants en unités entières de la devise. Un écart crée un rapprochement ouvert.">
+                <TextInput value={reconciliationForm.source} onChangeText={source => setReconciliationForm(v => ({ ...v, source }))} placeholder="Source (banque, Mobile Money…)" placeholderTextColor={C.muted} style={adminInput} />
+                <TextInput value={reconciliationForm.periodStart} onChangeText={periodStart => setReconciliationForm(v => ({ ...v, periodStart }))} placeholder="Début période (AAAA-MM-JJ)" placeholderTextColor={C.muted} style={adminInput} />
+                <TextInput value={reconciliationForm.periodEnd} onChangeText={periodEnd => setReconciliationForm(v => ({ ...v, periodEnd }))} placeholder="Fin période (AAAA-MM-JJ)" placeholderTextColor={C.muted} style={adminInput} />
+                <View style={{ flexDirection: 'row', gap: 8 }}>
+                  <TextInput value={reconciliationForm.expected} onChangeText={expected => setReconciliationForm(v => ({ ...v, expected }))} keyboardType="numeric" placeholder="Montant attendu" placeholderTextColor={C.muted} style={[adminInput, { flex: 1 }]} />
+                  <TextInput value={reconciliationForm.actual} onChangeText={actual => setReconciliationForm(v => ({ ...v, actual }))} keyboardType="numeric" placeholder="Montant constaté" placeholderTextColor={C.muted} style={[adminInput, { flex: 1 }]} />
+                </View>
+                <TextInput value={reconciliationForm.orderId} onChangeText={orderId => setReconciliationForm(v => ({ ...v, orderId }))} placeholder="UUID ordre associé (facultatif)" placeholderTextColor={C.muted} style={adminInput} />
+                <Action text="Enregistrer le rapprochement" onPress={() => void submitAdminForm('/v1/admin/reconciliations', reconciliationForm, 'Rapprochement enregistré et journalisé.')} />
+              </Card>
+            )}
+
+            {section === 'Grand livre' && (
+              <>
+                <Card title="Comptes comptables actifs" subtitle="Utilisez les codes ci-dessous pour créer une écriture équilibrée.">
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 7 }}>
+                    {ledgerAccounts.map(account => (
+                      <Pressable key={String(account.code)} onPress={() => setLedgerForm(v => ({ ...v, debitAccount: String(account.code) }))} style={{ backgroundColor: C.pale, padding: 8, borderRadius: 8 }}>
+                        <Text style={{ color: C.green, fontSize: 11, fontWeight: '800' }}>{String(account.code)} · {String(account.currency)}</Text>
+                        <Text style={{ color: C.muted, fontSize: 10 }}>{String(account.name)}</Text>
+                      </Pressable>
+                    ))}
+                  </View>
+                </Card>
+                <Card title="Nouvelle écriture" subtitle="Chaque écriture doit être équilibrée; les montants sont des entiers sans séparateur.">
+                  <TextInput value={ledgerForm.currency} onChangeText={currency => setLedgerForm(v => ({ ...v, currency: currency.toUpperCase() }))} placeholder="Devise" placeholderTextColor={C.muted} style={adminInput} />
+                  <Text style={adminLabel}>Débit</Text>
+                  <TextInput value={ledgerForm.debitAccount} onChangeText={debitAccount => setLedgerForm(v => ({ ...v, debitAccount }))} placeholder="Code compte débit" placeholderTextColor={C.muted} style={adminInput} />
+                  <TextInput value={ledgerForm.debit} onChangeText={debit => setLedgerForm(v => ({ ...v, debit }))} keyboardType="numeric" placeholder="Montant débit" placeholderTextColor={C.muted} style={adminInput} />
+                  <Text style={adminLabel}>Crédit</Text>
+                  <TextInput value={ledgerForm.creditAccount} onChangeText={creditAccount => setLedgerForm(v => ({ ...v, creditAccount }))} placeholder="Code compte crédit" placeholderTextColor={C.muted} style={adminInput} />
+                  <TextInput value={ledgerForm.credit} onChangeText={credit => setLedgerForm(v => ({ ...v, credit }))} keyboardType="numeric" placeholder="Montant crédit" placeholderTextColor={C.muted} style={adminInput} />
+                  <TextInput value={ledgerForm.orderId} onChangeText={orderId => setLedgerForm(v => ({ ...v, orderId }))} placeholder="UUID ordre associé (facultatif)" placeholderTextColor={C.muted} style={adminInput} />
+                  <TextInput value={ledgerForm.reason} onChangeText={reason => setLedgerForm(v => ({ ...v, reason }))} placeholder="Référence et motif" placeholderTextColor={C.muted} style={adminInput} />
+                  <Action text="Comptabiliser" onPress={() => void submitAdminForm('/v1/admin/ledger/transactions', {
+                    currency: ledgerForm.currency,
+                    reason: ledgerForm.reason,
+                    orderId: ledgerForm.orderId || undefined,
+                    entries: [
+                      { accountCode: ledgerForm.debitAccount, debit: ledgerForm.debit || '0', credit: '0' },
+                      { accountCode: ledgerForm.creditAccount, debit: '0', credit: ledgerForm.credit || '0' },
+                    ],
+                  }, 'Écriture comptabilisée et journalisée.')} />
+                </Card>
+                {items.map((row, i) => <Card key={i} title={`Écriture ${String(row.transaction_id).slice(0, 14)} · ${String(row.currency)}`} subtitle={`Débit ${String(row.total_debit)} · Crédit ${String(row.total_credit)} · ${String(row.created_at)} · ${String(row.reference)}`}>
+                  {Array.isArray(row.entries) && row.entries.map((entry: any, j: number) => <Text key={j} style={{ color: C.muted, fontSize: 11, marginTop: 3 }}>{String(entry.accountCode)} · D {String(entry.debit)} / C {String(entry.credit)}</Text>)}
+                </Card>)}
+              </>
+            )}
+
+            {section === 'Campagnes' && (
+              <>
+                <Card title="Créer une campagne" subtitle="La campagne reste en brouillon jusqu’à l’approbation d’un autre membre habilité.">
+                  <TextInput value={campaignForm.name} onChangeText={name => setCampaignForm(v => ({ ...v, name }))} placeholder="Nom de campagne" placeholderTextColor={C.muted} style={adminInput} />
+                  <TextInput value={campaignForm.country} onChangeText={country => setCampaignForm(v => ({ ...v, country: country.toUpperCase().slice(0, 2) }))} placeholder="Pays ISO à 2 lettres" placeholderTextColor={C.muted} style={adminInput} />
+                  <TextInput value={campaignForm.startsAt} onChangeText={startsAt => setCampaignForm(v => ({ ...v, startsAt }))} placeholder="Début (AAAA-MM-JJTHH:MM:SSZ)" placeholderTextColor={C.muted} style={adminInput} />
+                  <TextInput value={campaignForm.endsAt} onChangeText={endsAt => setCampaignForm(v => ({ ...v, endsAt }))} placeholder="Fin (AAAA-MM-JJTHH:MM:SSZ)" placeholderTextColor={C.muted} style={adminInput} />
+                  <TextInput value={campaignForm.budget} onChangeText={budget => setCampaignForm(v => ({ ...v, budget }))} keyboardType="numeric" placeholder="Budget en XOF" placeholderTextColor={C.muted} style={adminInput} />
+                  <Action text="Créer le brouillon" onPress={() => void submitAdminForm('/v1/admin/campaigns', { ...campaignForm, rules: {} }, 'Brouillon de campagne créé.')} />
+                </Card>
+                {items.map((row, i) => <Card key={i} title={`${String(row.name)} · ${String(row.status)}`} subtitle={`${String(row.country)} · Budget ${String(row.budget)} XOF · ${String(row.starts_at)} → ${String(row.ends_at)} · Créée par ${String(row.creator_name || row.created_by)}`}>
+                  {row.status === 'DRAFT' && <Action text="Soumettre à approbation" onPress={() => void decide(`/v1/admin/campaigns/${row.id}/approve`, {})} />}
+                </Card>)}
+              </>
+            )}
+
+            {section === 'Configuration' && (
+              <>
+                <Card title="Proposer un changement" subtitle="Les changements approuvés ne modifient pas automatiquement l’environnement de production; appliquez-les dans le système cible après revue.">
+                  <TextInput value={configForm.key} onChangeText={key => setConfigForm(v => ({ ...v, key }))} placeholder="Clé de configuration" placeholderTextColor={C.muted} style={adminInput} />
+                  <TextInput value={configForm.value} onChangeText={value => setConfigForm(v => ({ ...v, value }))} multiline placeholder="Valeur JSON" placeholderTextColor={C.muted} style={[adminInput, { minHeight: 70 }]} />
+                  <TextInput value={configForm.reason} onChangeText={reason => setConfigForm(v => ({ ...v, reason }))} placeholder="Motif obligatoire" placeholderTextColor={C.muted} style={adminInput} />
+                  <Action text="Soumettre pour approbation" onPress={() => {
+                    try {
+                      const value = JSON.parse(configForm.value);
+                      void submitAdminForm('/v1/admin/config-changes', { key: configForm.key, value, reason: configForm.reason }, 'Proposition enregistrée. Un autre superviseur doit l’approuver.');
+                    } catch {
+                      setError('La valeur doit être un JSON valide.');
+                    }
+                  }} />
+                </Card>
+                {items.map((row, i) => <Card key={i} title={`${String(row.config_key)} · ${String(row.status)}`} subtitle={`Proposée par ${String(row.proposer_name || row.proposed_by)} · Motif: ${String(row.reason)} · Valeur: ${JSON.stringify(row.proposed_value)}`}>
+                  {row.status === 'PENDING' && <Action text="Approuver (double contrôle)" onPress={() => void decide(`/v1/admin/config-changes/${row.id}/approve`, {})} />}
+                </Card>)}
+              </>
+            )}
+
+            {section === 'Partenaires' && (
+              <Card title="Enregistrer un partenaire" subtitle="Le registre crée uniquement une fiche désactivée. Il ne connecte aucun service et n’autorise pas d’opérations réelles.">
+                <TextInput value={partnerForm.name} onChangeText={name => setPartnerForm(v => ({ ...v, name }))} placeholder="Nom du partenaire" placeholderTextColor={C.muted} style={adminInput} />
+                <TextInput value={partnerForm.country} onChangeText={country => setPartnerForm(v => ({ ...v, country: country.toUpperCase().slice(0, 2) }))} placeholder="Pays ISO à 2 lettres" placeholderTextColor={C.muted} style={adminInput} />
+                <TextInput value={partnerForm.services} onChangeText={services => setPartnerForm(v => ({ ...v, services }))} placeholder="Services séparés par des virgules" placeholderTextColor={C.muted} style={adminInput} />
+                <TextInput value={partnerForm.assets} onChangeText={assets => setPartnerForm(v => ({ ...v, assets }))} placeholder="Actifs séparés par des virgules" placeholderTextColor={C.muted} style={adminInput} />
+                <Action text="Ajouter au registre (désactivé)" onPress={() => void submitAdminForm('/v1/admin/partners', {
+                  name: partnerForm.name,
+                  country: partnerForm.country,
+                  services: partnerForm.services.split(',').map(v => v.trim()).filter(Boolean),
+                  assets: partnerForm.assets.split(',').map(v => v.trim()).filter(Boolean),
+                }, 'Partenaire ajouté au registre en état désactivé.')} />
+              </Card>
+            )}
             {section === 'Partenaires' &&
               items.map((row, i) => (
                 <Card

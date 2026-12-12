@@ -34,6 +34,7 @@ Interfaces partagées : **Site Web (Netlify)**, **Telegram Mini App (Vercel)** e
    - `KYC_DOCUMENT_ENCRYPTION_KEY` (64 caractères hexadécimaux = clé dédiée aux justificatifs d’identité)
    - `OTP_PROVIDER_URL` et `OTP_PROVIDER_TOKEN` (obligatoires en production pour envoyer les codes OTP d’inscription/connexion)
    - `TELEGRAM_BOT_TOKEN` (pour la Mini App Telegram)
+   - `SUPABASE_URL` et `SUPABASE_ANON_KEY` (pour valider les liens de confirmation e-mail sur l’API Render)
    - `REAL_OPERATIONS_ENABLED=false` (laisser `false` tant que les partenaires liquidité/Mobile Money ne sont pas branchés)
 4. Migrations SQL :
    ```bash
@@ -58,6 +59,14 @@ Interfaces partagées : **Site Web (Netlify)**, **Telegram Mini App (Vercel)** e
 - **Output directory** : `apps/app/dist`
 - **Environment variable** : `EXPO_PUBLIC_API_URL=https://afribuild-exchange.onrender.com`
 - Liez l’URL Vercel dans `@BotFather` (`/newapp`).
+
+### D. Confirmation d’e-mail Supabase sur Render
+- Configurez `SUPABASE_URL` (par exemple `https://<project-ref>.supabase.co`) et `SUPABASE_ANON_KEY` dans les variables d’environnement du service API Render. N’utilisez pas la clé `service_role`.
+- Dans le modèle « Confirm signup » de Supabase Auth, faites pointer le lien vers l’API Render :
+  ```html
+  <a href="https://afribuild-exchange.onrender.com/auth/confirm?token_hash={{ .TokenHash }}&amp;type=email">Confirmer mon adresse e-mail</a>
+  ```
+- La route `/auth/confirm` de l’API valide le jeton auprès de Supabase Auth et affiche le résultat. Ce parcours Supabase est distinct de la vérification par code e-mail Afribuild.
 
 ---
 

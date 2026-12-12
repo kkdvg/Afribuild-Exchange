@@ -580,6 +580,66 @@ app.get('/', (_req, res) => {
   });
 });
 
+function sendEmailConfirmationPage(res: Response, status: number, title: string, message: string) {
+  res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
+  res.setHeader('Cache-Control', 'no-store');
+  res.status(status).type('html').send(`<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${title} · Afribuild</title>
+<style>body{margin:0;background:#f3f7f5;color:#17251f;font:16px system-ui,sans-serif;min-height:100vh;display:grid;place-items:center}.card{box-sizing:border-box;width:min(92vw,460px);padding:32px;border-radius:20px;background:white;box-shadow:0 12px 36px #1232;text-align:center}h1{font-size:24px;margin:0 0 12px}p{line-height:1.55;color:#52645b}a{color:#0e684c;font-weight:700}</style></head>
+<body><main class="card"><h1>${title}</h1><p>${message}</p><p><a href="mailto:afribuildexchange@gmail.com">afribuildexchange@gmail.com</a></p></main></body></html>`);
+}
+
+function sendEmailConfirmationPrompt(res: Response, tokenHash: string, type: string) {
+  const escapeHtml = (value: string) => value.replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]!);
+  res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
+  res.setHeader('Cache-Control', 'no-store');
+  res.type('html').send(`<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Confirmer votre adresse · Afribuild</title>
+<style>body{margin:0;background:#f3f7f5;color:#17251f;font:16px system-ui,sans-serif;min-height:100vh;display:grid;place-items:center}.card{box-sizing:border-box;width:min(92vw,460px);padding:32px;border-radius:20px;background:white;box-shadow:0 12px 36px #1232;text-align:center}h1{font-size:24px;margin:0 0 12px}p{line-height:1.55;color:#52645b}button{border:0;border-radius:10px;padding:13px 20px;background:#0e684c;color:white;font-size:15px;font-weight:700;cursor:pointer}a{color:#0e684c;font-weight:700}</style></head>
+<body><main class="card"><h1>Confirmer votre adresse e-mail</h1><p>Appuyez sur le bouton pour terminer la confirmation avec Supabase.</p><form method="post" action="/auth/confirm"><input type="hidden" name="token_hash" value="${escapeHtml(tokenHash)}"><input type="hidden" name="type" value="${escapeHtml(type)}"><button type="submit">Confirmer mon adresse</button></form><p><a href="mailto:afribuildexchange@gmail.com">afribuildexchange@gmail.com</a></p></main></body></html>`);
+}
+
+app.get('/auth/confirm', (req, res) => {
+  const tokenHash = asText(req.query.token_hash || req.query.token, 2048);
+  const type = asText(req.query.type, 32) || 'email';
+  if (!tokenHash || !['email', 'signup', 'email_change'].includes(type)) {
+    return sendEmailConfirmationPage(res, 400, 'Lien invalide', 'Ce lien de confirmation est incomplet ou ne correspond pas à une confirmation d’e-mail.');
+  }
+  if (!process.env.SUPABASE_URL?.trim() || !process.env.SUPABASE_ANON_KEY?.trim()) {
+    return sendEmailConfirmationPage(res, 503, 'Configuration requise', 'La confirmation Supabase n’est pas encore configurée sur le serveur.');
+  }
+  return sendEmailConfirmationPrompt(res, tokenHash, type);
+});
+
+app.post('/auth/confirm', express.urlencoded({ extended: false, limit: '4kb' }), asyncRoute(async (req, res) => {
+  const tokenHash = asText(req.body?.token_hash, 2048);
+  const type = asText(req.body?.type, 32) || 'email';
+  if (!tokenHash || !['email', 'signup', 'email_change'].includes(type)) {
+    return sendEmailConfirmationPage(res, 400, 'Lien invalide', 'Ce lien de confirmation est incomplet ou ne correspond pas à une confirmation d’e-mail.');
+  }
+  const supabaseUrl = process.env.SUPABASE_URL?.trim().replace(/\/+$/, '');
+  const supabaseKey = process.env.SUPABASE_ANON_KEY?.trim();
+  if (!supabaseUrl || !supabaseKey) {
+    return sendEmailConfirmationPage(res, 503, 'Configuration requise', 'La confirmation Supabase n’est pas encore configurée sur le serveur.');
+  }
+  try {
+    const response = await fetch(`${supabaseUrl}/auth/v1/verify`, {
+      method: 'POST',
+      headers: { apikey: supabaseKey, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token_hash: tokenHash, type }),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!response.ok) {
+      return sendEmailConfirmationPage(res, 400, 'Confirmation impossible', 'Ce lien est invalide, a expiré ou a déjà été utilisé. Demandez un nouveau lien de confirmation.');
+    }
+    return sendEmailConfirmationPage(res, 200, 'Adresse e-mail confirmée', 'Votre adresse e-mail a été confirmée par Supabase. Vous pouvez revenir à Afribuild.');
+  } catch {
+    return sendEmailConfirmationPage(res, 503, 'Service indisponible', 'La confirmation ne peut pas être vérifiée pour le moment. Réessayez dans quelques instants.');
+  }
+}));
+
 app.get(
   '/health',
   asyncRoute(async (_req, res) => {
@@ -2527,6 +2587,30 @@ app.get(
 );
 
 app.get(
+  '/v1/admin/tickets/:id/messages',
+  auth,
+  internal,
+  requireRoles('support', 'supervisor', 'admin'),
+  asyncRoute(async (req, res) => {
+    if (!pool) return sendError(res, 503, 'Base de données requise');
+    const ticket = await query<{ id: string }>('SELECT id FROM support_tickets WHERE id=$1', [req.params.id]);
+    if (!ticket.rowCount) return sendError(res, 404, 'Ticket introuvable');
+    const messages = await query(
+      `SELECT m.id,m.author_id,u.display_name AS author_name,m.body,m.attachment_refs,m.internal_note,m.created_at
+       FROM ticket_messages m LEFT JOIN users u ON u.id=m.author_id
+       WHERE m.ticket_id=$1 ORDER BY m.created_at ASC`,
+      [req.params.id]
+    );
+    await query(
+      "INSERT INTO audit_logs(id,actor_id,action,resource_type,resource_id,new_value,correlation_id) VALUES($1,$2,'TICKET_MESSAGES_VIEWED','support_ticket',$3,$4,$5)",
+      [randomUUID(), req.user!.id, req.params.id, JSON.stringify({ count: messages.rowCount }), req.correlationId]
+    );
+    res.setHeader('Cache-Control', 'no-store, private');
+    res.json({ items: messages.rows });
+  })
+);
+
+app.get(
   '/v1/admin/partners',
   auth,
   internal,
@@ -2539,6 +2623,36 @@ app.get(
       [limit, offset]
     );
     res.json({ items: r.rows, limit, offset });
+  })
+);
+
+app.post(
+  '/v1/admin/partners',
+  auth,
+  internal,
+  requireRoles('admin', 'supervisor', 'treasury'),
+  asyncRoute(async (req, res) => {
+    if (!pool) return sendError(res, 503, 'Base de données requise');
+    const name = asText(req.body?.name, 100);
+    const country = asText(req.body?.country, 2).toUpperCase();
+    const normalizeList = (value: unknown) => Array.isArray(value)
+      ? [...new Set(value.map(item => asText(item, 60)).filter(Boolean))].slice(0, 20)
+      : [];
+    const services = normalizeList(req.body?.services);
+    const assets = normalizeList(req.body?.assets);
+    if (!name || !/^[A-Z]{2}$/.test(country)) return sendError(res, 400, 'Nom et code pays ISO requis');
+    const id = randomUUID();
+    await transaction(async client => {
+      await client.query(
+        "INSERT INTO partners(id,name,country,services,assets,status,licensed) VALUES($1,$2,$3,$4,$5,'DISABLED',false)",
+        [id, name, country, services, assets]
+      );
+      await client.query(
+        "INSERT INTO audit_logs(id,actor_id,action,resource_type,resource_id,new_value,correlation_id) VALUES($1,$2,'PARTNER_REGISTERED','partner',$3,$4,$5)",
+        [randomUUID(), req.user!.id, id, JSON.stringify({ name, country, services, assets, status: 'DISABLED' }), req.correlationId]
+      );
+    });
+    res.status(201).json({ id, status: 'DISABLED' });
   })
 );
 
@@ -2585,6 +2699,33 @@ app.post(
       );
     });
     res.status(201).json({ id, status: diff === '0' ? 'MATCHED' : 'OPEN', difference: diff });
+  })
+);
+
+app.post(
+  '/v1/admin/reconciliations/:id/resolve',
+  auth,
+  internal,
+  requireRoles('finance', 'treasury', 'supervisor', 'admin'),
+  asyncRoute(async (req, res) => {
+    if (!pool) return sendError(res, 503, 'Base de données requise');
+    const reason = asText(req.body?.reason, 500);
+    if (!reason) return sendError(res, 400, 'Motif de résolution requis');
+    const result = await transaction(async client => {
+      const prior = await client.query('SELECT status,difference FROM reconciliations WHERE id=$1 FOR UPDATE', [req.params.id]);
+      if (!prior.rowCount || prior.rows[0].status !== 'OPEN') return null;
+      const updated = await client.query(
+        "UPDATE reconciliations SET status='RESOLVED',resolution=$2,resolved_at=now() WHERE id=$1 RETURNING id,status,difference",
+        [req.params.id, reason]
+      );
+      await client.query(
+        "INSERT INTO audit_logs(id,actor_id,action,resource_type,resource_id,reason,old_value,new_value,correlation_id) VALUES($1,$2,'RECONCILIATION_RESOLVED','reconciliation',$3,$4,$5,$6,$7)",
+        [randomUUID(), req.user!.id, req.params.id, reason, JSON.stringify(prior.rows[0]), JSON.stringify(updated.rows[0]), req.correlationId]
+      );
+      return updated.rows[0];
+    });
+    if (!result) return sendError(res, 409, 'Rapprochement introuvable ou déjà traité');
+    res.json(result);
   })
 );
 
@@ -2749,6 +2890,25 @@ app.post(
   })
 );
 
+app.get(
+  '/v1/admin/campaigns',
+  auth,
+  internal,
+  requireRoles('admin', 'supervisor', 'marketing', 'finance'),
+  asyncRoute(async (req, res) => {
+    if (!pool) return sendError(res, 503, 'Base de données requise');
+    const { limit, offset } = getPagination(req);
+    const rows = await query(
+      `SELECT c.id,c.name,c.country,c.starts_at,c.ends_at,c.budget::text,c.rules,c.status,c.created_by,c.approved_by,c.created_at,
+        creator.display_name AS creator_name,approver.display_name AS approver_name
+       FROM campaigns c LEFT JOIN users creator ON creator.id=c.created_by LEFT JOIN users approver ON approver.id=c.approved_by
+       ORDER BY c.created_at DESC LIMIT $1 OFFSET $2`,
+      [limit, offset]
+    );
+    res.json({ items: rows.rows, limit, offset });
+  })
+);
+
 app.post(
   '/v1/admin/campaigns/:id/approve',
   auth,
@@ -2860,14 +3020,30 @@ app.post(
   requireRoles('support', 'supervisor', 'admin'),
   asyncRoute(async (req, res) => {
     if (!pool) return sendError(res, 503, 'Base de données requise');
-    const assigned = asText(req.body?.assignedTo, 40) || null;
+    const assignedRaw = asText(req.body?.assignedTo, 40);
+    const assigned = assignedRaw === 'me' ? req.user!.id : assignedRaw || null;
     const status = asText(req.body?.status, 20) || 'OPEN';
-    const r = await query(
-      'UPDATE support_tickets SET assigned_to=$2,status=$3 WHERE id=$1 RETURNING id,status,assigned_to,sla_due_at',
-      [req.params.id, assigned, status]
-    );
-    if (!r.rowCount) return sendError(res, 404, 'Ticket introuvable');
-    res.json(r.rows[0]);
+    if (!['OPEN', 'IN_PROGRESS', 'WAITING_USER', 'RESOLVED', 'CLOSED'].includes(status)) {
+      return sendError(res, 400, 'Statut de ticket invalide');
+    }
+    if (assigned && !/^[0-9a-f-]{36}$/i.test(assigned)) return sendError(res, 400, 'Identifiant d’assignation invalide');
+    const result = await transaction(async client => {
+      const prior = await client.query('SELECT status,assigned_to FROM support_tickets WHERE id=$1 FOR UPDATE', [req.params.id]);
+      if (!prior.rowCount) return null;
+      const updated = await client.query(
+        `UPDATE support_tickets SET assigned_to=$2,status=$3,
+         resolved_at=CASE WHEN $3 IN ('RESOLVED','CLOSED') THEN COALESCE(resolved_at,now()) ELSE NULL END
+         WHERE id=$1 RETURNING id,status,assigned_to,sla_due_at,resolved_at`,
+        [req.params.id, assigned, status]
+      );
+      await client.query(
+        "INSERT INTO audit_logs(id,actor_id,action,resource_type,resource_id,old_value,new_value,correlation_id) VALUES($1,$2,'TICKET_UPDATED','support_ticket',$3,$4,$5,$6)",
+        [randomUUID(), req.user!.id, req.params.id, JSON.stringify(prior.rows[0]), JSON.stringify(updated.rows[0]), req.correlationId]
+      );
+      return updated.rows[0];
+    });
+    if (!result) return sendError(res, 404, 'Ticket introuvable');
+    res.json(result);
   })
 );
 
@@ -2887,6 +3063,10 @@ app.post(
       [id, req.params.id, req.user!.id, body, internalNote]
     );
     if (!r.rowCount) return sendError(res, 404, 'Ticket introuvable');
+    await query(
+      "INSERT INTO audit_logs(id,actor_id,action,resource_type,resource_id,new_value,correlation_id) VALUES($1,$2,'TICKET_MESSAGE_ADDED','support_ticket',$3,$4,$5)",
+      [randomUUID(), req.user!.id, req.params.id, JSON.stringify({ messageId: id, internalNote }), req.correlationId]
+    );
     res.status(201).json({ id });
   })
 );
@@ -2914,6 +3094,25 @@ app.post(
       [randomUUID(), req.user!.id, id, reason, JSON.stringify({ key, value: req.body.value }), req.correlationId]
     );
     res.status(202).json({ id, status: 'PENDING_APPROVAL' });
+  })
+);
+
+app.get(
+  '/v1/admin/config-changes',
+  auth,
+  internal,
+  requireRoles('admin', 'supervisor'),
+  asyncRoute(async (req, res) => {
+    if (!pool) return sendError(res, 503, 'Base de données requise');
+    const { limit, offset } = getPagination(req);
+    const rows = await query(
+      `SELECT c.id,c.config_key,c.old_value,c.proposed_value,c.proposed_by,c.approved_by,c.reason,c.status,c.expires_at,c.created_at,
+        proposer.display_name AS proposer_name,approver.display_name AS approver_name
+       FROM config_changes c LEFT JOIN users proposer ON proposer.id=c.proposed_by LEFT JOIN users approver ON approver.id=c.approved_by
+       ORDER BY c.created_at DESC LIMIT $1 OFFSET $2`,
+      [limit, offset]
+    );
+    res.json({ items: rows.rows, limit, offset });
   })
 );
 
@@ -2984,6 +3183,38 @@ app.post(
       );
     });
     res.status(201).json({ transactionId: txid, status: 'POSTED' });
+  })
+);
+
+app.get(
+  '/v1/admin/ledger/accounts',
+  auth,
+  internal,
+  requireRoles('finance', 'treasury', 'supervisor', 'admin'),
+  asyncRoute(async (_req, res) => {
+    if (!pool) return sendError(res, 503, 'Base de données requise');
+    const rows = await query('SELECT code,name,currency,account_type,active FROM ledger_accounts ORDER BY currency,code');
+    res.json({ items: rows.rows });
+  })
+);
+
+app.get(
+  '/v1/admin/ledger/transactions',
+  auth,
+  internal,
+  requireRoles('finance', 'treasury', 'supervisor', 'admin'),
+  asyncRoute(async (req, res) => {
+    if (!pool) return sendError(res, 503, 'Base de données requise');
+    const { limit, offset } = getPagination(req);
+    const rows = await query(
+      `SELECT e.transaction_id,e.currency,min(e.reference) AS reference,min(e.created_at) AS created_at,
+        sum(e.debit)::text AS total_debit,sum(e.credit)::text AS total_credit,
+        json_agg(json_build_object('accountCode',a.code,'accountName',a.name,'debit',e.debit::text,'credit',e.credit::text,'orderId',e.order_id)) AS entries
+       FROM ledger_entries e JOIN ledger_accounts a ON a.id=e.account_id
+       GROUP BY e.transaction_id,e.currency ORDER BY min(e.created_at) DESC LIMIT $1 OFFSET $2`,
+      [limit, offset]
+    );
+    res.json({ items: rows.rows, limit, offset });
   })
 );
 

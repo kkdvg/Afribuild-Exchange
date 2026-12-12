@@ -31,11 +31,24 @@ export function KycPanel({
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
-  async function pickDocument(kind: DocumentKind) {
+  async function pickDocument(kind: DocumentKind, source: 'camera' | 'library') {
     setError('');
     try {
-      const result = kind === 'SELFIE'
-        ? await ImagePicker.launchCameraAsync({ mediaTypes: ['images'], cameraType: ImagePicker.CameraType.front, allowsEditing: false, base64: true, quality: 0.8 })
+      if (source === 'camera') {
+        const permission = await ImagePicker.requestCameraPermissionsAsync();
+        if (!permission.granted) {
+          setError('Autorisez l’accès à la caméra pour photographier ce justificatif.');
+          return;
+        }
+      }
+      const result = source === 'camera'
+        ? await ImagePicker.launchCameraAsync({
+            mediaTypes: ['images'],
+            cameraType: kind === 'SELFIE' ? ImagePicker.CameraType.front : ImagePicker.CameraType.back,
+            allowsEditing: false,
+            base64: true,
+            quality: 0.8,
+          })
         : await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], allowsEditing: false, base64: true, quality: 0.8 });
       if (result.canceled || !result.assets?.[0]) return;
       const asset = result.assets[0];
@@ -81,7 +94,7 @@ export function KycPanel({
       const draft = await draftResponse.json();
       if (!draftResponse.ok) throw new Error(draft.error || 'Impossible de créer le dossier KYC');
 
-      for (const { kind } of documents) {
+      for (const kind of requiredKinds) {
         const image = selected[kind]!;
         const upload = await request(`/v1/kyc/${draft.id}/documents/${kind}`, {
           method: 'POST',
@@ -147,9 +160,38 @@ export function KycPanel({
                 <Text style={{ fontSize: 12, color: C.ink, fontWeight: '800' }}>{item.label}</Text>
                 <Text style={{ fontSize: 10, color: C.muted, marginTop: 2 }}>{image ? 'Image prête à envoyer' : item.hint}</Text>
               </View>
-              <Pressable onPress={() => void pickDocument(item.kind)} disabled={busy} style={{ paddingHorizontal: 11, paddingVertical: 8, borderRadius: 9, backgroundColor: C.greenLight }}>
-                <Text style={{ color: C.green, fontWeight: '900', fontSize: 11 }}>{image ? 'Changer' : 'Ajouter'}</Text>
-              </Pressable>
+              {item.kind === 'SELFIE' ? (
+                <Pressable
+                  onPress={() => void pickDocument(item.kind, 'camera')}
+                  disabled={busy}
+                  accessibilityRole="button"
+                  accessibilityLabel={image ? 'Reprendre le selfie avec la caméra' : 'Prendre un selfie avec la caméra'}
+                  style={{ paddingHorizontal: 11, paddingVertical: 8, borderRadius: 9, backgroundColor: C.greenLight }}
+                >
+                  <Text style={{ color: C.green, fontWeight: '900', fontSize: 11 }}>{image ? 'Reprendre' : 'Prendre'}</Text>
+                </Pressable>
+              ) : (
+                <View style={{ flexDirection: 'row', gap: 6 }}>
+                  <Pressable
+                    onPress={() => void pickDocument(item.kind, 'library')}
+                    disabled={busy}
+                    accessibilityRole="button"
+                    accessibilityLabel={`${image ? 'Changer' : 'Choisir'} ${item.label} depuis la galerie`}
+                    style={{ paddingHorizontal: 9, paddingVertical: 8, borderRadius: 9, backgroundColor: C.greenLight }}
+                  >
+                    <Text style={{ color: C.green, fontWeight: '900', fontSize: 11 }}>Galerie</Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => void pickDocument(item.kind, 'camera')}
+                    disabled={busy}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Photographier ${item.label}`}
+                    style={{ paddingHorizontal: 9, paddingVertical: 8, borderRadius: 9, backgroundColor: C.greenLight }}
+                  >
+                    <Text style={{ color: C.green, fontWeight: '900', fontSize: 11 }}>Caméra</Text>
+                  </Pressable>
+                </View>
+              )}
             </View>
           );
         })}

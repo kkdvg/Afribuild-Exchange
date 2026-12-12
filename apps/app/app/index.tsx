@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Linking,
   Modal,
   Platform,
   Pressable,
@@ -1698,6 +1699,21 @@ export default function Home() {
 
                     {expandedSetting === 'support' && (
                       <View style={s.settingsDrawer}>
+                        <Text style={[s.settingsDrawerText, { marginBottom: 4 }]}>Contacter directement l’équipe</Text>
+                        <Pressable
+                          onPress={() => {
+                            void Linking.openURL('mailto:afribuildexchange@gmail.com').catch(() => {
+                              setTicketNotice('Écrivez-nous à afribuildexchange@gmail.com.');
+                            });
+                          }}
+                          accessibilityRole="link"
+                          accessibilityLabel="Contacter l’équipe Afribuild par e-mail"
+                          style={{ alignSelf: 'flex-start', marginBottom: 12 }}
+                        >
+                          <Text style={{ color: C.green, fontSize: 13, fontWeight: '800', textDecorationLine: 'underline' }}>
+                            afribuildexchange@gmail.com
+                          </Text>
+                        </Pressable>
                         <Text style={s.settingsDrawerTitle}>{t.supportCategory}</Text>
                         <View style={s.chipGroup}>
                           {[
