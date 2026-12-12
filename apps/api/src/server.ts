@@ -41,6 +41,9 @@ declare global {
 }
 
 export const app = express();
+// Render terminates TLS and forwards requests through one trusted proxy.
+// Use the originating client IP for rate limits and audit hashing.
+app.set('trust proxy', 1);
 const port = Number(process.env.PORT || 4000);
 const isProduction = process.env.NODE_ENV === 'production';
 const isTest = process.env.NODE_ENV === 'test';
@@ -3015,6 +3018,7 @@ app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
     : undefined;
   console.error({
     message: err instanceof Error ? err.message : 'unknown',
+    stack: err instanceof Error ? err.stack : undefined,
     code: pgError?.code,
     table: pgError?.table,
     column: pgError?.column,
