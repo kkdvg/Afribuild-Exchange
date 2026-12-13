@@ -2249,7 +2249,7 @@ app.post(
       );
     } else {
       await query(
-        "INSERT INTO kyc_cases(id,user_id,country,level,status,private_data_ciphertext,private_data_iv,private_data_auth_tag,document_type,consent_version,consented_at) VALUES($1,$2,$3,1,'DRAFT',$4,$5,$6,$7,$8,$9,now())",
+        "INSERT INTO kyc_cases(id,user_id,country,level,status,private_data_ciphertext,private_data_iv,private_data_auth_tag,document_type,consent_version,consented_at) VALUES($1,$2,$3,1,'DRAFT',$4,$5,$6,$7,$8,now())",
         [id, req.user!.id, country, privateData.ciphertext, privateData.iv, privateData.authTag, documentType, 'kyc-consent-v1']
       );
     }
