@@ -164,7 +164,6 @@ export default function Home() {
   const [accountEmail, setAccountEmail] = useState('');
   const [pendingEmail, setPendingEmail] = useState('');
   const [emailInput, setEmailInput] = useState('');
-  const [emailCode, setEmailCode] = useState('');
   const [emailVerified, setEmailVerified] = useState(false);
   const [emailBusy, setEmailBusy] = useState(false);
   const [emailNotice, setEmailNotice] = useState('');
@@ -243,36 +242,30 @@ export default function Home() {
         body: JSON.stringify({ email: emailInput.trim() }),
       });
       const data = await response.json();
-      if (!response.ok) throw new Error(data.error || 'Envoi du code impossible');
+      if (!response.ok) throw new Error(data.error || 'Envoi du lien impossible');
       setPendingEmail(data.email);
-      setEmailCode('');
-      setEmailNotice(data.devCode ? `Code de développement : ${data.devCode}` : `Un code a été envoyé à ${data.email}.`);
+      setEmailNotice(`Lien de confirmation envoyé à ${data.email}. Ouvrez-le, puis actualisez le statut ici.`);
     } catch (e) {
-      setEmailNotice(e instanceof Error ? e.message : 'Envoi du code impossible');
+      setEmailNotice(e instanceof Error ? e.message : 'Envoi du lien impossible');
     } finally {
       setEmailBusy(false);
     }
   }
 
-  async function verifyAccountEmail() {
+  async function refreshAccountEmailStatus() {
     setEmailBusy(true);
     setEmailNotice('');
     try {
-      const response = await authFetch('/v1/me/email/verify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: pendingEmail, code: emailCode.trim() }),
-      });
+      const response = await authFetch('/v1/me');
       const data = await response.json();
-      if (!response.ok) throw new Error(data.error || 'Vérification impossible');
-      setAccountEmail(data.email);
-      setEmailInput(data.email);
-      setPendingEmail('');
-      setEmailCode('');
-      setEmailVerified(true);
-      setEmailNotice('Adresse e-mail vérifiée.');
+      if (!response.ok) throw new Error(data.error || 'Actualisation impossible');
+      setAccountEmail(data.user?.email || '');
+      setEmailInput(data.pendingEmail || data.user?.email || '');
+      setPendingEmail(data.pendingEmail || '');
+      setEmailVerified(!!data.emailVerified);
+      setEmailNotice(data.emailVerified ? 'Adresse e-mail confirmée par Supabase.' : 'La confirmation n’apparaît pas encore. Ouvrez le lien reçu, puis réessayez.');
     } catch (e) {
-      setEmailNotice(e instanceof Error ? e.message : 'Vérification impossible');
+      setEmailNotice(e instanceof Error ? e.message : 'Actualisation impossible');
     } finally {
       setEmailBusy(false);
     }
@@ -1370,7 +1363,7 @@ export default function Home() {
                     <Text style={s.settingsSectionTitle}>Adresse e-mail</Text>
                     <View style={s.settingsCard}>
                       <Text style={s.settingsRowDesc}>
-                        Aucun numéro de téléphone n’est nécessaire pour un compte créé avec Telegram. Ajoutez un e-mail et confirmez le code reçu.
+                        Ajoutez ou modifiez votre adresse e-mail. Supabase enverra un lien de confirmation ; aucun code n’est à saisir.
                       </Text>
                       <TextInput
                         value={emailInput}
@@ -1393,29 +1386,12 @@ export default function Home() {
                         onPress={() => void requestEmailVerification()}
                         style={[s.primaryButton, { alignSelf: 'flex-start', marginTop: 10, opacity: emailBusy || !emailInput.trim() ? 0.55 : 1 }]}
                       >
-                        {emailBusy ? <ActivityIndicator size="small" color={C.limeDark} /> : <Text style={s.primaryButtonText}>Envoyer le code de vérification</Text>}
+                        {emailBusy ? <ActivityIndicator size="small" color={C.limeDark} /> : <Text style={s.primaryButtonText}>Envoyer le lien de confirmation</Text>}
                       </Pressable>
                       {!!pendingEmail && (
-                        <View style={{ marginTop: 12 }}>
-                          <Text style={{ fontSize: 12, color: C.muted }}>Code envoyé à {pendingEmail}</Text>
-                          <TextInput
-                            value={emailCode}
-                            onChangeText={value => setEmailCode(value.replace(/\D/g, '').slice(0, 6))}
-                            keyboardType="number-pad"
-                            maxLength={6}
-                            placeholder="Code à 6 chiffres"
-                            placeholderTextColor={C.mutedLight}
-                            accessibilityLabel="Code de vérification e-mail"
-                            style={[s.addressInput, { marginTop: 8 }]}
-                          />
-                          <Pressable
-                            disabled={emailBusy || emailCode.length !== 6}
-                            onPress={() => void verifyAccountEmail()}
-                            style={[s.secondaryButton, { alignSelf: 'flex-start', marginTop: 8, opacity: emailBusy || emailCode.length !== 6 ? 0.55 : 1 }]}
-                          >
-                            <Text style={s.secondaryButtonText}>Vérifier l’e-mail</Text>
-                          </Pressable>
-                        </View>
+                        <Pressable onPress={() => void refreshAccountEmailStatus()} disabled={emailBusy} style={[s.secondaryButton, { alignSelf: 'flex-start', marginTop: 10, opacity: emailBusy ? 0.55 : 1 }]}>
+                          <Text style={s.secondaryButtonText}>J’ai confirmé mon adresse</Text>
+                        </Pressable>
                       )}
                       {!!emailNotice && <Text style={{ fontSize: 12, lineHeight: 17, color: emailNotice.includes('impossible') || emailNotice.includes('invalide') ? C.danger : C.green, marginTop: 8 }}>{emailNotice}</Text>}
                     </View>

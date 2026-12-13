@@ -32,6 +32,7 @@ Interfaces partagées : **Site Web (Netlify)**, **Telegram Mini App (Vercel)** e
    - `JWT_SECRET`, `OTP_SECRET`, `IP_HASH_SECRET` (chacun >= 32 caractères aléatoires)
    - `MFA_ENCRYPTION_KEY` (64 caractères hexadécimaux = 32 octets)
    - `KYC_DOCUMENT_ENCRYPTION_KEY` (64 caractères hexadécimaux = clé dédiée aux justificatifs d’identité)
+   - `BACKOFFICE_USERNAME` et `BACKOFFICE_PASSWORD` (identifiants de la page d’administration)
    - `OTP_PROVIDER_URL` et `OTP_PROVIDER_TOKEN` (obligatoires en production pour envoyer les codes OTP d’inscription/connexion)
    - `TELEGRAM_BOT_TOKEN` (pour la Mini App Telegram)
    - `SUPABASE_URL` et `SUPABASE_ANON_KEY` (pour valider les liens de confirmation e-mail sur l’API Render)

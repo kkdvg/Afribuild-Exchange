@@ -569,7 +569,7 @@ async function dispatchOtpChallenge(destination: string, purpose: 'login' | 'reg
   return { expiresAt: expires.toISOString(), delivery: 'console-dev-only' as const, devCode: isTest ? code : undefined };
 }
 
-async function sendSupabaseSignupConfirmation(email: string, displayName: string): Promise<boolean> {
+async function sendSupabaseSignupConfirmation(email: string, displayName: string, userId?: string): Promise<boolean> {
   const supabaseUrl = process.env.SUPABASE_URL?.trim().replace(/\/+$/, '');
   const anonKey = process.env.SUPABASE_ANON_KEY?.trim();
   if (!supabaseUrl || !anonKey) {
@@ -584,7 +584,7 @@ async function sendSupabaseSignupConfirmation(email: string, displayName: string
     const response = await fetch(signupUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', apikey: anonKey },
-      body: JSON.stringify({ email, password: randomBytes(32).toString('base64url'), data: { display_name: displayName } }),
+      body: JSON.stringify({ email, password: randomBytes(32).toString('base64url'), data: { display_name: displayName, ...(userId ? { afribuild_user_id: userId } : {}) } }),
       signal: AbortSignal.timeout(8000),
     });
     if (!response.ok) {
@@ -679,13 +679,27 @@ app.post('/auth/confirm', express.urlencoded({ extended: false, limit: '4kb' }),
       body: JSON.stringify({ token_hash: tokenHash, type }),
       signal: AbortSignal.timeout(10000),
     });
-    const verificationPayload = await response.clone().json().catch(() => null) as { user?: { email?: string } } | null;
+    const verificationPayload = await response.clone().json().catch(() => null) as { user?: { id?: string; email?: string; user_metadata?: { afribuild_user_id?: string } } } | null;
     const verifiedEmail = verificationPayload?.user?.email?.trim().toLowerCase();
+    const afribuildUserId = verificationPayload?.user?.user_metadata?.afribuild_user_id;
     if (response.ok && pool && verifiedEmail) {
       await query(
-        'UPDATE users SET email_verified_at=COALESCE(email_verified_at,now()),updated_at=now() WHERE lower(email)=lower($1)',
-        [verifiedEmail]
+        `UPDATE users SET
+           email=CASE WHEN lower(pending_email)=lower($2) THEN pending_email ELSE email END,
+           email_verified_at=now(),
+           pending_email=CASE WHEN lower(pending_email)=lower($2) THEN NULL ELSE pending_email END,
+           updated_at=now()
+         WHERE ($1::uuid IS NOT NULL AND id=$1::uuid AND (lower(email)=lower($2) OR lower(pending_email)=lower($2)))
+            OR ($1::uuid IS NULL AND (lower(email)=lower($2) OR lower(pending_email)=lower($2)))`,
+        [afribuildUserId || null, verifiedEmail]
       );
+    } else if (response.ok && verifiedEmail && afribuildUserId) {
+      const account = memoryUsers.get(afribuildUserId);
+      if (account && (account.email?.toLowerCase() === verifiedEmail || account.pendingEmail?.toLowerCase() === verifiedEmail)) {
+        account.email = verifiedEmail;
+        account.emailVerifiedAt = Date.now();
+        account.pendingEmail = undefined;
+      }
     }
     if (!response.ok) {
       return sendEmailConfirmationPage(res, 400, 'Confirmation impossible', 'Ce lien est invalide, a expiré ou a déjà été utilisé. Demandez un nouveau lien de confirmation.');
@@ -1042,7 +1056,7 @@ app.post(
       tokens = await issueSessionTokens(userId, req.ip, false);
     }
 
-    const emailVerificationSent = await sendSupabaseSignupConfirmation(email, displayName);
+    const emailVerificationSent = await sendSupabaseSignupConfirmation(email, displayName, userId);
     res.status(201).json({
       ...tokens,
       tokenType: 'Bearer',
@@ -1432,12 +1446,14 @@ app.post(
   asyncRoute(async (req, res) => {
     const email = asText(req.body?.email, 254).toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return sendError(res, 400, 'Adresse e-mail invalide');
+    let displayName = '';
 
     if (pool) {
-      const current = await query<{ email: string | null; email_verified_at: Date | null }>(
-        'SELECT email,email_verified_at FROM users WHERE id=$1', [req.user!.id]
+      const current = await query<{ email: string | null; email_verified_at: Date | null; display_name: string | null }>(
+        'SELECT email,email_verified_at,display_name FROM users WHERE id=$1', [req.user!.id]
       );
       if (!current.rowCount) return sendError(res, 404, 'Compte introuvable');
+      displayName = current.rows[0].display_name || '';
       if (current.rows[0].email?.toLowerCase() === email && current.rows[0].email_verified_at) {
         return sendError(res, 409, 'Cette adresse e-mail est déjà vérifiée');
       }
@@ -1455,6 +1471,7 @@ app.post(
     } else {
       const user = memoryUsers.get(req.user!.id);
       if (!user) return sendError(res, 404, 'Compte introuvable');
+      displayName = user.displayName || '';
       if (user.email?.toLowerCase() === email && user.emailVerifiedAt) return sendError(res, 409, 'Cette adresse e-mail est déjà vérifiée');
       const occupied = [...new Set(memoryUsers.values())].some(other =>
         other.id !== user.id && (other.email?.toLowerCase() === email || other.pendingEmail?.toLowerCase() === email)
@@ -1463,12 +1480,9 @@ app.post(
       user.pendingEmail = email;
     }
 
-    try {
-      const challenge = await dispatchOtpChallenge(email, 'email-verification');
-      res.status(202).json({ email, verificationRequired: true, ...challenge });
-    } catch (error: any) {
-      return sendError(res, error?.statusCode || 503, error?.message || 'Envoi du code e-mail impossible');
-    }
+    const sent = await sendSupabaseSignupConfirmation(email, displayName, req.user!.id);
+    if (!sent) return sendError(res, 503, 'Supabase n’a pas pu envoyer le lien. Vérifiez la confirmation e-mail et le SMTP du projet.');
+    res.status(202).json({ email, verificationRequired: true, delivery: 'supabase-confirmation-link' });
   })
 );
 
@@ -3000,6 +3014,30 @@ app.post(
       [randomUUID(), req.user!.id, req.params.id, JSON.stringify(r.rows[0]), req.correlationId]
     );
     res.json({ id: req.params.id, status: 'ACTIVE' });
+  })
+);
+
+app.post(
+  '/v1/admin/session',
+  authRateLimit,
+  asyncRoute(async (req, res) => {
+    const expectedUsername = process.env.BACKOFFICE_USERNAME?.trim();
+    const expectedPassword = process.env.BACKOFFICE_PASSWORD;
+    if (!expectedUsername || !expectedPassword) {
+      return sendError(res, 503, 'Identifiants du backoffice non configurés dans Render');
+    }
+    const suppliedUsername = asText(req.body?.username, 100);
+    const suppliedPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+    const usernameMatches = suppliedUsername.length === expectedUsername.length && timingSafeEqual(Buffer.from(suppliedUsername), Buffer.from(expectedUsername));
+    const passwordMatches = suppliedPassword.length === expectedPassword.length && timingSafeEqual(Buffer.from(suppliedPassword), Buffer.from(expectedPassword));
+    if (!usernameMatches || !passwordMatches) return sendError(res, 401, 'Nom d’utilisateur ou mot de passe incorrect');
+    if (!pool) return sendError(res, 503, 'Base de données requise pour ouvrir le backoffice');
+    const administrator = await query<{ id: string }>(
+      "SELECT u.id FROM users u JOIN user_roles r ON r.user_id=u.id WHERE u.status='ACTIVE' AND r.role='admin' AND r.revoked_at IS NULL ORDER BY r.granted_at ASC LIMIT 1"
+    );
+    if (!administrator.rowCount) return sendError(res, 503, 'Aucun compte administrateur actif n’est configuré dans la base');
+    const tokens = await issueSessionTokens(administrator.rows[0].id, req.ip, true);
+    res.json({ ...tokens, tokenType: 'Bearer' });
   })
 );
 

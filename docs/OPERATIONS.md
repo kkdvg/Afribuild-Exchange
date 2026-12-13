@@ -1,5 +1,9 @@
 # Configuration opérationnelle (développement)
 
+## Accès au backoffice
+
+Configurez `BACKOFFICE_USERNAME` et `BACKOFFICE_PASSWORD` dans les variables d’environnement du service API Render. Ces identifiants ouvrent une session dédiée au backoffice, qui n’est pas conservée dans le navigateur après sa fermeture. L’API associe cette session au premier compte utilisateur actif ayant le rôle `admin` afin de conserver l’attribution des actions dans l’audit. Un administrateur doit donc déjà exister dans `user_roles`. Gardez le mot de passe long, unique et secret.
+
 ## Créer le premier compte interne
 
 Inscris d’abord un compte depuis l’application en mode développement, puis retrouve son UUID par son e-mail ou téléphone. Attribue uniquement le rôle nécessaire via une connexion PostgreSQL protégée :

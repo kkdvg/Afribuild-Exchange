@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { ActivityIndicator, Image, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
 import { Link, Stack } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import { AuthPanel, API, loadToken, refreshSessionToken } from '../src/AuthPanel';
+import { API } from '../src/AuthPanel';
 import { C } from '../src/styles';
 import { useI18n } from '../src/i18n';
 
@@ -33,7 +33,11 @@ const emptyKycChecks: KycChecks = { documentReadable: false, identityMatches: fa
 export default function AdminPage() {
   const { lang, setLang, t } = useI18n();
   const [token, setToken] = useState<string | null>(null);
-  const [authReady, setAuthReady] = useState(false);
+  const [refreshToken, setRefreshToken] = useState<string | null>(null);
+  const [authReady, setAuthReady] = useState(true);
+  const [loginUsername, setLoginUsername] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [loginBusy, setLoginBusy] = useState(false);
   const [section, setSection] = useState<Section>('Vue');
   const [items, setItems] = useState<Record<string, unknown>[]>([]);
   const [offset, setOffset] = useState(0);
@@ -55,6 +59,18 @@ export default function AdminPage() {
   const [ledgerAccounts, setLedgerAccounts] = useState<Record<string, unknown>[]>([]);
   const [ledgerForm, setLedgerForm] = useState({ currency: 'XOF', debitAccount: 'CASH_XOF', debit: '', creditAccount: 'PAYABLE_XOF', credit: '', reason: '', orderId: '' });
 
+  const renewAdminSession = useCallback(async (): Promise<string | null> => {
+    if (!refreshToken) return null;
+    const response = await fetch(`${API}/v1/auth/refresh`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ refreshToken }),
+    });
+    if (!response.ok) { setToken(null); setRefreshToken(null); return null; }
+    const data = await response.json();
+    setToken(data.accessToken || null);
+    setRefreshToken(data.refreshToken || null);
+    return data.accessToken || null;
+  }, [refreshToken]);
+
   const adminApi = useCallback(async (path: string, init: RequestInit = {}) => {
     if (!token) throw new Error('Session interne requise');
     const run = (authToken: string) => fetch(`${API}${path}`, {
@@ -63,7 +79,7 @@ export default function AdminPage() {
     });
     let response = await run(token);
     if (response.status === 401) {
-      const renewed = await refreshSessionToken();
+      const renewed = await renewAdminSession();
       if (renewed) {
         setToken(renewed);
         response = await run(renewed);
@@ -72,13 +88,28 @@ export default function AdminPage() {
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || 'Action refusée');
     return data as Record<string, any>;
-  }, [token]);
+  }, [token, renewAdminSession]);
 
-  useEffect(() => {
-    void loadToken()
-      .then(tkn => setToken(tkn))
-      .finally(() => setAuthReady(true));
-  }, []);
+  async function loginBackoffice() {
+    setLoginBusy(true);
+    setError('');
+    try {
+      const response = await fetch(`${API}/v1/admin/session`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: loginUsername, password: loginPassword }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Connexion au backoffice impossible');
+      setToken(data.accessToken);
+      setRefreshToken(data.refreshToken);
+      setLoginPassword('');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Connexion au backoffice impossible');
+    } finally {
+      setLoginBusy(false);
+    }
+  }
 
   useEffect(() => {
     setOffset(0);
@@ -96,7 +127,7 @@ export default function AdminPage() {
         headers: { Authorization: `Bearer ${tkn}` },
       });
       if (r.status === 401) {
-        const nextToken = await refreshSessionToken();
+        const nextToken = await renewAdminSession();
         if (nextToken && !cancel) {
           setToken(nextToken);
           return run(nextToken);
@@ -128,7 +159,7 @@ export default function AdminPage() {
     return () => {
       cancel = true;
     };
-  }, [token, section, offset, refresh]);
+  }, [token, section, offset, refresh, renewAdminSession]);
 
   useEffect(() => {
     if (!token || section !== 'Grand livre') return;
@@ -151,7 +182,7 @@ export default function AdminPage() {
     try {
       let response = await fetch(`${API}/v1/admin/kyc/${id}/documents`, { headers: { Authorization: `Bearer ${token}` } });
       if (response.status === 401) {
-        const nextToken = await refreshSessionToken();
+        const nextToken = await renewAdminSession();
         if (nextToken) {
           setToken(nextToken);
           response = await fetch(`${API}/v1/admin/kyc/${id}/documents`, { headers: { Authorization: `Bearer ${nextToken}` } });
@@ -322,7 +353,14 @@ export default function AdminPage() {
           <ActivityIndicator color={C.green} style={{ margin: 40 }} />
         ) : !token ? (
           <View style={{ maxWidth: 460, width: '100%', alignSelf: 'center', marginTop: 10 }}>
-            <AuthPanel onAuthenticated={tkn => setToken(tkn)} />
+            <View style={{ padding: 22, borderRadius: 16, backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: C.line }}>
+              <Text style={{ color: C.ink, fontSize: 20, fontWeight: '900' }}>Connexion au backoffice</Text>
+              <Text style={{ color: C.muted, fontSize: 12, lineHeight: 18, marginTop: 6 }}>Utilisez les identifiants configurés dans les variables d’environnement Render.</Text>
+              <TextInput value={loginUsername} onChangeText={setLoginUsername} autoCapitalize="none" autoCorrect={false} placeholder="Nom d’utilisateur" placeholderTextColor={C.muted} style={adminInput} />
+              <TextInput value={loginPassword} onChangeText={setLoginPassword} secureTextEntry placeholder="Mot de passe" placeholderTextColor={C.muted} style={adminInput} />
+              {!!error && <Text style={{ color: C.danger, fontSize: 12, fontWeight: '700', marginTop: 10 }}>{error}</Text>}
+              <Action text={loginBusy ? 'Connexion…' : 'Se connecter'} disabled={loginBusy || !loginUsername.trim() || !loginPassword} onPress={() => void loginBackoffice()} />
+            </View>
           </View>
         ) : (
           <>
@@ -353,6 +391,18 @@ export default function AdminPage() {
                 </Pressable>
               ))}
             </ScrollView>
+
+            <Pressable
+              onPress={() => {
+                const currentToken = token;
+                setToken(null);
+                setRefreshToken(null);
+                if (currentToken) void fetch(`${API}/v1/auth/logout`, { method: 'POST', headers: { Authorization: `Bearer ${currentToken}` } });
+              }}
+              style={{ alignSelf: 'flex-end', paddingVertical: 8, paddingHorizontal: 12, marginBottom: 10 }}
+            >
+              <Text style={{ color: C.green, fontWeight: '800', fontSize: 12 }}>Se déconnecter</Text>
+            </Pressable>
 
             {!!pending && (
               <View
