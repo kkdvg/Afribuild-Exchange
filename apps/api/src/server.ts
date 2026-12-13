@@ -588,6 +588,21 @@ async function sendSupabaseSignupConfirmation(email: string, displayName: string
       signal: AbortSignal.timeout(8000),
     });
     if (!response.ok) {
+      // Supabase may already have created an unconfirmed user during an earlier attempt.
+      // In that case, resend its signup confirmation instead of silently giving up.
+      if (response.status === 400 || response.status === 422) {
+        const resendUrl = new URL(`${supabaseUrl}/auth/v1/resend`);
+        resendUrl.searchParams.set('redirect_to', redirectTo);
+        const resend = await fetch(resendUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', apikey: anonKey },
+          body: JSON.stringify({ type: 'signup', email }),
+          signal: AbortSignal.timeout(8000),
+        });
+        if (resend.ok) return true;
+        console.warn({ event: 'supabase_signup_confirmation_failed', status: response.status, resendStatus: resend.status });
+        return false;
+      }
       console.warn({ event: 'supabase_signup_confirmation_failed', status: response.status });
       return false;
     }
