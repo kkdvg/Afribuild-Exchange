@@ -70,6 +70,8 @@ Interfaces partagées : **Site Web (Netlify)**, **Telegram Mini App (Vercel)** e
 
 ---
 
+À l’inscription, l’API demande à Supabase Auth d’envoyer le lien de confirmation. L’envoi reste non bloquant : le compte Afribuild est immédiatement actif. Pour que l’e-mail parte, activez la confirmation d’e-mail du fournisseur **Email** dans Supabase, configurez un SMTP de production et autorisez `https://afribuild-exchange.onrender.com/auth/confirm` dans les URL de redirection. Définissez aussi `SUPABASE_EMAIL_REDIRECT_URL` sur cette adresse dans Render.
+
 ## 3. Commandes locales & Tests
 
 ```bash

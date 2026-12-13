@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { ActivityIndicator, Image, Pressable, Text, TextInput, View } from 'react-native';
+import { useEffect, useRef, useState } from 'react';
+import { ActivityIndicator, Image, Platform, Pressable, Text, TextInput, View } from 'react-native';
 import * as ImagePicker from 'expo-image-picker';
 import { C, styles as s } from './styles';
 
@@ -32,10 +32,69 @@ export function KycPanel({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [webCameraKind, setWebCameraKind] = useState<DocumentKind | null>(null);
+  const cameraHostRef = useRef<View>(null);
 
   useEffect(() => {
     setLegalName(current => current || initialLegalName || '');
   }, [initialLegalName]);
+
+  useEffect(() => {
+    if (!webCameraKind || Platform.OS !== 'web') return;
+    let stream: MediaStream | null = null;
+    let cancelled = false;
+    let video: HTMLVideoElement | null = null;
+    void (async () => {
+      try {
+        if (!navigator.mediaDevices?.getUserMedia) throw new Error('Caméra indisponible. Ouvrez cette page en HTTPS sur un appareil compatible.');
+        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: webCameraKind === 'SELFIE' ? 'user' : 'environment' }, audio: false });
+        if (cancelled) { stream.getTracks().forEach(track => track.stop()); return; }
+        const host = cameraHostRef.current as unknown as HTMLElement | null;
+        if (!host) return;
+        video = document.createElement('video');
+        video.autoplay = true;
+        video.playsInline = true;
+        video.muted = true;
+        video.style.width = '100%';
+        video.style.height = '100%';
+        video.style.objectFit = 'cover';
+        if (webCameraKind === 'SELFIE') video.style.transform = 'scaleX(-1)';
+        video.srcObject = stream;
+        host.replaceChildren(video);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : 'Impossible d’ouvrir la caméra selfie.');
+        setWebCameraKind(null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+      stream?.getTracks().forEach(track => track.stop());
+      video?.remove();
+    };
+  }, [webCameraKind]);
+
+  function captureWebDocument() {
+    const host = cameraHostRef.current as unknown as HTMLElement | null;
+    const video = host?.querySelector('video');
+    if (!video || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {
+      setError('Attendez que la caméra soit prête, puis reprenez le selfie.');
+      return;
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    canvas.getContext('2d')?.drawImage(video, 0, 0);
+    const uri = canvas.toDataURL('image/jpeg', 0.85);
+    const base64 = uri.split(',')[1];
+    if (!base64 || base64.length > 5_600_000) {
+      setError('La photo dépasse 4 Mo. Reprenez-la à une résolution plus faible.');
+      return;
+    }
+    if (!webCameraKind) return;
+    setSelected(current => ({ ...current, [webCameraKind]: { base64, mimeType: 'image/jpeg', uri } }));
+    setWebCameraKind(null);
+    setError('');
+  }
 
   async function pickDocument(kind: DocumentKind, source: 'camera' | 'library') {
     setError('');
@@ -171,7 +230,7 @@ export function KycPanel({
               </View>
               {item.kind === 'SELFIE' ? (
                 <Pressable
-                  onPress={() => void pickDocument(item.kind, 'camera')}
+                  onPress={() => Platform.OS === 'web' ? setWebCameraKind(item.kind) : void pickDocument(item.kind, 'camera')}
                   disabled={busy}
                   accessibilityRole="button"
                   accessibilityLabel={image ? 'Reprendre le selfie avec la caméra' : 'Prendre un selfie avec la caméra'}
@@ -191,7 +250,7 @@ export function KycPanel({
                     <Text style={{ color: C.green, fontWeight: '900', fontSize: 11 }}>Galerie</Text>
                   </Pressable>
                   <Pressable
-                    onPress={() => void pickDocument(item.kind, 'camera')}
+                    onPress={() => Platform.OS === 'web' ? setWebCameraKind(item.kind) : void pickDocument(item.kind, 'camera')}
                     disabled={busy}
                     accessibilityRole="button"
                     accessibilityLabel={`Photographier ${item.label}`}
@@ -205,6 +264,19 @@ export function KycPanel({
           );
         })}
       </View>
+      {webCameraKind && Platform.OS === 'web' && (
+        <View style={{ marginTop: 12, gap: 10 }}>
+          <View ref={cameraHostRef} style={{ width: '100%', height: 280, overflow: 'hidden', borderRadius: 14, backgroundColor: '#10251D' }} />
+          <View style={{ flexDirection: 'row', gap: 8 }}>
+            <Pressable onPress={captureWebDocument} style={{ flex: 1, alignItems: 'center', padding: 12, borderRadius: 10, backgroundColor: C.green }}>
+              <Text style={{ color: '#FFFFFF', fontWeight: '800' }}>{webCameraKind === 'SELFIE' ? 'Prendre le selfie' : `Photographier le ${webCameraKind === 'ID_FRONT' ? 'recto' : 'verso'}`}</Text>
+            </Pressable>
+            <Pressable onPress={() => setWebCameraKind(null)} style={{ alignItems: 'center', padding: 12, borderRadius: 10, backgroundColor: C.pale }}>
+              <Text style={{ color: C.ink, fontWeight: '800' }}>Annuler</Text>
+            </Pressable>
+          </View>
+        </View>
+      )}
 
       <Pressable onPress={() => setConsent(value => !value)} accessibilityRole="checkbox" accessibilityState={{ checked: consent }} style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 9, marginTop: 16 }}>
         <View style={{ width: 20, height: 20, borderRadius: 6, borderWidth: 1, borderColor: consent ? C.green : C.line, backgroundColor: consent ? C.green : '#FFFFFF', alignItems: 'center', justifyContent: 'center' }}>

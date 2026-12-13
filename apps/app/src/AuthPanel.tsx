@@ -22,20 +22,22 @@ export async function saveSessionTokens(accessToken: string | null, refreshToken
 
   if (Platform.OS === 'web') {
     try {
-      // Use sessionStorage (cleared when browser tab/session closes) and remove any legacy localStorage token
+      // Keep the session across browser restarts; the server enforces the 30-day inactivity limit.
       window.localStorage?.removeItem('afribuild_token');
       window.localStorage?.removeItem('skalet_token');
       if (accessToken) {
-        window.sessionStorage?.setItem('afribuild_access', accessToken);
+        window.localStorage?.setItem('afribuild_access', accessToken);
       } else {
-        window.sessionStorage?.removeItem('afribuild_access');
+        window.localStorage?.removeItem('afribuild_access');
       }
       if (refreshToken !== undefined) {
-        if (refreshToken) window.sessionStorage?.setItem('afribuild_refresh', refreshToken);
-        else window.sessionStorage?.removeItem('afribuild_refresh');
+        if (refreshToken) window.localStorage?.setItem('afribuild_refresh', refreshToken);
+        else window.localStorage?.removeItem('afribuild_refresh');
       } else if (!accessToken) {
-        window.sessionStorage?.removeItem('afribuild_refresh');
+        window.localStorage?.removeItem('afribuild_refresh');
       }
+      window.sessionStorage?.removeItem('afribuild_access');
+      window.sessionStorage?.removeItem('afribuild_refresh');
     } catch {}
     return;
   }
@@ -63,10 +65,16 @@ export async function loadToken(): Promise<string | null> {
     try {
       window.localStorage?.removeItem('afribuild_token');
       window.localStorage?.removeItem('skalet_token');
-      const stored = window.sessionStorage?.getItem('afribuild_access');
+      const stored = window.localStorage?.getItem('afribuild_access') || window.sessionStorage?.getItem('afribuild_access');
       if (stored) {
         memoryAccessToken = stored;
-        memoryRefreshToken = window.sessionStorage?.getItem('afribuild_refresh') || null;
+        memoryRefreshToken = window.localStorage?.getItem('afribuild_refresh') || window.sessionStorage?.getItem('afribuild_refresh') || null;
+        if (!window.localStorage?.getItem('afribuild_access')) {
+          window.localStorage?.setItem('afribuild_access', stored);
+          if (memoryRefreshToken) window.localStorage?.setItem('afribuild_refresh', memoryRefreshToken);
+          window.sessionStorage?.removeItem('afribuild_access');
+          window.sessionStorage?.removeItem('afribuild_refresh');
+        }
         return stored;
       }
     } catch {}
@@ -86,7 +94,7 @@ export async function loadRefreshToken(): Promise<string | null> {
   if (memoryRefreshToken) return memoryRefreshToken;
   if (Platform.OS === 'web') {
     try {
-      const r = window.sessionStorage?.getItem('afribuild_refresh') || null;
+      const r = window.localStorage?.getItem('afribuild_refresh') || window.sessionStorage?.getItem('afribuild_refresh') || null;
       memoryRefreshToken = r;
       return r;
     } catch {

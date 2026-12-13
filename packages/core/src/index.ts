@@ -47,10 +47,10 @@ export type PaymentMethod = {
 };
 
 export const PAYMENT_METHODS: PaymentMethod[] = [
-  { id: 'TMONEY', name: 'T-Money', subname: 'TogoCom', operator: 'Togo Telecom', country: 'TG', feePercent: 1.5, badgeColor: '#008542', ussdHint: '*145#' },
-  { id: 'FLOOZ', name: 'Moov Flooz', subname: 'Moov Africa', operator: 'Moov Africa', country: 'TG', feePercent: 1.5, badgeColor: '#004B9B', ussdHint: '*155#' },
-  { id: 'MOMO', name: 'MTN MoMo', subname: 'MTN Mobile Money', operator: 'MTN', country: 'UEMOA', feePercent: 1.5, badgeColor: '#FFCC00', ussdHint: '*133#' },
-  { id: 'WAVE', name: 'Wave Mobile Money', subname: 'Région UEMOA', operator: 'Wave', country: 'UEMOA', feePercent: 1.0, badgeColor: '#1DC4FF', ussdHint: 'App Wave' },
+  { id: 'TMONEY', name: 'T-Money', subname: 'TogoCom', operator: 'Togo Telecom', country: 'TG', feePercent: 1.6, badgeColor: '#008542', ussdHint: '*145#' },
+  { id: 'FLOOZ', name: 'Moov Flooz', subname: 'Moov Africa', operator: 'Moov Africa', country: 'TG', feePercent: 1.6, badgeColor: '#004B9B', ussdHint: '*155#' },
+  { id: 'MOMO', name: 'MTN MoMo', subname: 'MTN Mobile Money', operator: 'MTN', country: 'UEMOA', feePercent: 1.6, badgeColor: '#FFCC00', ussdHint: '*133#' },
+  { id: 'WAVE', name: 'Wave Mobile Money', subname: 'Région UEMOA', operator: 'Wave', country: 'UEMOA', feePercent: 1.6, badgeColor: '#1DC4FF', ussdHint: 'App Wave' },
   { id: 'CARD', name: 'Carte Bancaire', subname: 'Visa / Mastercard', operator: 'Banque', country: 'ALL', feePercent: 2.5, badgeColor: '#1A1F36', ussdHint: '3D Secure' },
 ];
 
@@ -65,6 +65,10 @@ export type Quote = {
   spreadPercent: number;
   feePercent: number;
   feeFiat: number;
+  networkFeeUnits?: string;
+  networkFeeAmount?: number;
+  networkFeeAsset?: string;
+  networkFeePercent?: number;
   estimatedAsset: number;
   estimatedAssetUnits: string;
   expiresAt: string;
@@ -100,12 +104,12 @@ export function createQuote(
   kind: OrderKind,
   amountFiat: number,
   asset: Asset,
-  feePercent = 1.5,
+  feePercent = 1.6,
   mode: 'demo' | 'live' = 'demo',
   livePriceXof?: number
 ): Quote {
   amountFiat = Math.trunc(Math.max(0, amountFiat));
-  const safeFeePercent = Math.max(0, Math.min(10, Number(feePercent) || 1.5));
+  const safeFeePercent = Math.max(0, Math.min(10, Number(feePercent) || 1.6));
   const unitPrice = Math.max(1, Math.round(livePriceXof || asset.priceXof));
   const spreadPercent = asset.symbol === 'USDT' && kind === 'buy'
     ? Number((((USDT_BUY_RATE_XOF / unitPrice) - 1) * 100).toFixed(2))
@@ -117,9 +121,17 @@ export function createQuote(
   const feeBps = BigInt(Math.round(safeFeePercent * 100));
   const feeFiat = Number((BigInt(amountFiat) * feeBps) / 10000n);
   const netFiat = Math.max(0, amountFiat - feeFiat);
-  const units = asset.symbol === 'USDT' && kind === 'buy'
+  const grossUnits = asset.symbol === 'USDT' && kind === 'buy'
     ? (BigInt(netFiat) * (10n ** BigInt(asset.decimals))) / BigInt(USDT_BUY_RATE_XOF)
     : (BigInt(netFiat) * (10n ** BigInt(asset.decimals)) * 1000n) / (BigInt(unitPrice) * spreadNumerator);
+  // 0.05 USD on the reference purchase of 12.31776 USDT equals
+  // 0.05 / 12.31776 = 625 / 153972 (about 0.4059%).
+  const transferFeeNumerator = 625n;
+  const transferFeeDenominator = 153_972n;
+  const networkFeeUnits = kind === 'buy'
+    ? (grossUnits * transferFeeNumerator + transferFeeDenominator - 1n) / transferFeeDenominator
+    : 0n;
+  const units = grossUnits > networkFeeUnits ? grossUnits - networkFeeUnits : 0n;
   return {
     kind,
     amountFiat,
@@ -129,6 +141,12 @@ export function createQuote(
     spreadPercent,
     feePercent: safeFeePercent,
     feeFiat,
+    ...(networkFeeUnits > 0n ? {
+      networkFeeUnits: networkFeeUnits.toString(),
+      networkFeeAmount: Number(networkFeeUnits) / (10 ** asset.decimals),
+      networkFeeAsset: asset.symbol,
+      networkFeePercent: Number(transferFeeNumerator * 1_000_000n / transferFeeDenominator) / 10_000,
+    } : {}),
     estimatedAsset: Number(units) / (10 ** asset.decimals),
     estimatedAssetUnits: units.toString(),
     expiresAt: new Date(Date.now() + 60_000).toISOString(),
@@ -139,13 +157,13 @@ export function createQuote(
 export function createSellQuote(
   cryptoAmount: string,
   asset: Asset,
-  feePercent = 1.5,
+  feePercent = 1.6,
   mode: 'demo' | 'live' = 'demo',
   livePriceXof?: number
 ): Quote | null {
   const input = parseUnits(cryptoAmount, asset.decimals);
   if (input === null || input <= 0n) return null;
-  const safeFeePercent = Math.max(0, Math.min(10, Number(feePercent) || 1.5));
+  const safeFeePercent = Math.max(0, Math.min(10, Number(feePercent) || 1.6));
   const unitPrice = Math.max(1, Math.round(livePriceXof || asset.priceXof));
   const sellUsdtAtFixedRate = asset.symbol === 'USDT';
   const spreadPercent = sellUsdtAtFixedRate

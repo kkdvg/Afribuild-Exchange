@@ -1133,12 +1133,20 @@ export default function Home() {
 
                       <View style={s.tradeSummaryRow}>
                         <Text style={s.tradeSummaryLabel}>
-                          {`Frais ${paymentMethod.name} (${paymentMethod.feePercent}%)`}
+                          {`${paymentMethod.id === 'CARD' ? 'Frais carte' : `Frais Mobile Money · ${paymentMethod.name}`} (${paymentMethod.feePercent}%)`}
                         </Text>
                         <Text style={s.tradeSummaryHighlight}>
                           {liveQuote ? `${formatXof(liveQuote.feeFiat)} XOF` : '—'}
                         </Text>
                       </View>
+                      {!!liveQuote?.networkFeeAmount && !!liveQuote.networkFeeAsset && (
+                        <View style={s.tradeSummaryRow}>
+                          <Text style={s.tradeSummaryLabel}>{`Frais de transfert (${liveQuote.networkFeePercent?.toLocaleString('fr-FR', { minimumFractionDigits: 4, maximumFractionDigits: 4 })} %, prélevés)`}</Text>
+                          <Text style={s.tradeSummaryHighlight}>
+                            {`≈ ${formatCrypto(liveQuote.networkFeeAmount, selectedAsset.displayDecimals)} ${liveQuote.networkFeeAsset}`}
+                          </Text>
+                        </View>
+                      )}
 
                       <View style={s.tradeSummaryRow}>
                         <Text style={s.tradeSummaryLabel}>Délai estimé</Text>
@@ -2027,9 +2035,15 @@ export default function Home() {
                     </Text>
                   </View>
                   <View style={s.quoteRow}>
-                    <Text style={s.quoteLabel}>Frais estimés</Text>
+                    <Text style={s.quoteLabel}>{paymentMethod.id === 'CARD' ? `Frais carte (${paymentMethod.feePercent}%)` : `Frais Mobile Money (${paymentMethod.feePercent}%)`}</Text>
                     <Text style={s.quoteValue}>{formatXof(liveQuote.feeFiat)} XOF</Text>
                   </View>
+                  {!!liveQuote.networkFeeAmount && !!liveQuote.networkFeeAsset && (
+                    <View style={s.quoteRow}>
+                      <Text style={s.quoteLabel}>{`Frais de transfert (${liveQuote.networkFeePercent?.toLocaleString('fr-FR', { minimumFractionDigits: 4, maximumFractionDigits: 4 })} %, prélevés)`}</Text>
+                      <Text style={s.quoteValue}>{`≈ ${formatCrypto(liveQuote.networkFeeAmount, selectedAsset.displayDecimals)} ${liveQuote.networkFeeAsset}`}</Text>
+                    </View>
+                  )}
                   <View style={s.quoteRow}>
                     <Text style={s.quoteLabel}>Montant estimé reçu</Text>
                     <Text style={[s.quoteValue, { color: C.green, fontWeight: '900' }]}>

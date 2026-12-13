@@ -1,0 +1,3 @@
+ALTER TABLE quotes
+  ADD COLUMN IF NOT EXISTS network_fee_units NUMERIC(78,0) NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS network_fee_asset TEXT;

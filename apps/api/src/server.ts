@@ -132,7 +132,7 @@ app.use((req, res, next) => {
 });
 
 const ACCESS_TOKEN_TTL_SECONDS = 900; // 15 minutes
-const REFRESH_TOKEN_TTL_SECONDS = 86400 * 7; // 7 days
+const REFRESH_TOKEN_TTL_SECONDS = 86400 * 30; // Sliding 30-day inactivity window
 
 type User = {
   id: string;
@@ -569,6 +569,39 @@ async function dispatchOtpChallenge(destination: string, purpose: 'login' | 'reg
   return { expiresAt: expires.toISOString(), delivery: 'console-dev-only' as const, devCode: isTest ? code : undefined };
 }
 
+async function sendSupabaseSignupConfirmation(email: string, displayName: string): Promise<boolean> {
+  const supabaseUrl = process.env.SUPABASE_URL?.trim().replace(/\/+$/, '');
+  const anonKey = process.env.SUPABASE_ANON_KEY?.trim();
+  if (!supabaseUrl || !anonKey) {
+    console.warn({ event: 'supabase_signup_confirmation_skipped', reason: 'Supabase Auth is not configured' });
+    return false;
+  }
+
+  try {
+    const redirectTo = process.env.SUPABASE_EMAIL_REDIRECT_URL?.trim() || 'https://afribuild-exchange.onrender.com/auth/confirm';
+    const signupUrl = new URL(`${supabaseUrl}/auth/v1/signup`);
+    signupUrl.searchParams.set('redirect_to', redirectTo);
+    const response = await fetch(signupUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', apikey: anonKey },
+      body: JSON.stringify({ email, password: randomBytes(32).toString('base64url'), data: { display_name: displayName } }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) {
+      console.warn({ event: 'supabase_signup_confirmation_failed', status: response.status });
+      return false;
+    }
+    const result = await response.json() as { session?: unknown; user?: { email?: string; email_confirmed_at?: string | null; confirmed_at?: string | null } };
+    const returnedEmail = result.user?.email?.toLowerCase();
+    const pendingConfirmation = !result.session && returnedEmail === email && !result.user?.email_confirmed_at && !result.user?.confirmed_at;
+    if (!pendingConfirmation) console.warn({ event: 'supabase_signup_confirmation_not_pending' });
+    return pendingConfirmation;
+  } catch {
+    console.warn({ event: 'supabase_signup_confirmation_failed', reason: 'request failed' });
+    return false;
+  }
+}
+
 // ─── Public / Discovery ───────────────────────────────────────────────────────
 app.get('/', (_req, res) => {
   res.json({
@@ -631,6 +664,14 @@ app.post('/auth/confirm', express.urlencoded({ extended: false, limit: '4kb' }),
       body: JSON.stringify({ token_hash: tokenHash, type }),
       signal: AbortSignal.timeout(10000),
     });
+    const verificationPayload = await response.clone().json().catch(() => null) as { user?: { email?: string } } | null;
+    const verifiedEmail = verificationPayload?.user?.email?.trim().toLowerCase();
+    if (response.ok && pool && verifiedEmail) {
+      await query(
+        'UPDATE users SET email_verified_at=COALESCE(email_verified_at,now()),updated_at=now() WHERE lower(email)=lower($1)',
+        [verifiedEmail]
+      );
+    }
     if (!response.ok) {
       return sendEmailConfirmationPage(res, 400, 'Confirmation impossible', 'Ce lien est invalide, a expiré ou a déjà été utilisé. Demandez un nouveau lien de confirmation.');
     }
@@ -986,11 +1027,13 @@ app.post(
       tokens = await issueSessionTokens(userId, req.ip, false);
     }
 
+    const emailVerificationSent = await sendSupabaseSignupConfirmation(email, displayName);
     res.status(201).json({
       ...tokens,
       tokenType: 'Bearer',
       user: { id: user.id, phone: user.phone, email: user.email, displayName: user.displayName, country: user.country, status: user.status },
       phoneVerified: false,
+      emailVerificationSent,
     });
   })
 );
@@ -1807,7 +1850,7 @@ app.post(
       realOpsEnabled && !!enabled.rowCount && !!countryRow.rows[0]?.enabled && !!countryRow.rows[0]?.legal_reviewed;
     const id = randomUUID();
     const row = await query(
-      'INSERT INTO quotes(id,user_id,kind,country,source_asset,source_network,target_asset,fiat_amount,rate,fee,estimated_crypto,mode,input_amount,estimated_fiat,expires_at) VALUES($1,$2,$3,$4,$5,$6,NULL,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING *',
+      'INSERT INTO quotes(id,user_id,kind,country,source_asset,source_network,target_asset,fiat_amount,rate,fee,estimated_crypto,network_fee_units,network_fee_asset,mode,input_amount,estimated_fiat,expires_at) VALUES($1,$2,$3,$4,$5,$6,NULL,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING *',
       [
         id,
         req.user?.id || null,
@@ -1819,6 +1862,8 @@ app.post(
         quote.indicativeRate.toFixed(18),
         quote.feeFiat,
         quote.estimatedAssetUnits,
+        quote.networkFeeUnits || '0',
+        quote.networkFeeAsset || null,
         activeForReal ? 'live' : 'demo',
         inputUnits,
         kind === 'sell' ? fiatAmount : null,
@@ -1829,6 +1874,10 @@ app.post(
       ...row.rows[0],
       feePercent: quote.feePercent,
       spreadPercent: quote.spreadPercent,
+      networkFeeUnits: quote.networkFeeUnits || '0',
+      networkFeeAmount: quote.networkFeeAmount || 0,
+      networkFeeAsset: quote.networkFeeAsset || null,
+      networkFeePercent: quote.networkFeePercent || 0,
       network: asset.network,
       priceSource: market.source,
       realOperations: activeForReal,
