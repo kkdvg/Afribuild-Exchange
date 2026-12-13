@@ -30,6 +30,7 @@ export default function RegisterScreen() {
   const telegram = useTelegram();
   const [nom, setNom] = useState('');
   const [prenom, setPrenom] = useState('');
+  const [email, setEmail] = useState('');
   const [country, setCountry] = useState(COUNTRIES[0]);
   const [numero, setNumero] = useState('');
   const [password, setPassword] = useState('');
@@ -49,6 +50,11 @@ export default function RegisterScreen() {
     setInfo('');
     if (!nom.trim() || !prenom.trim()) {
       setError('Veuillez renseigner votre nom et votre prénom.');
+      return;
+    }
+    const cleanEmail = email.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setError('Veuillez renseigner une adresse e-mail valide.');
       return;
     }
     const cleanNum = numero.trim().replace(/\s+/g, '');
@@ -77,6 +83,7 @@ export default function RegisterScreen() {
           nom: nom.trim(),
           prenom: prenom.trim(),
           phone: formattedPhone,
+          email: cleanEmail,
           country: country.code,
           password,
           telegramInitData: telegram.initData || undefined,
@@ -180,7 +187,7 @@ export default function RegisterScreen() {
             <View style={s.registerHero}>
               <Text style={s.registerHeroEyebrow}>AFRIBUILD EXCHANGE · XOF</Text>
               <Text style={s.registerHeroTitle}>Votre compte, en quelques ?tapes</Text>
-              <Text style={s.registerHeroSub}>Achetez et vendez vos cryptos avec des frais affich?s avant confirmation. Vous pourrez ajouter et v?rifier votre e-mail apr?s la cr?ation.</Text>
+              <Text style={s.registerHeroSub}>Achetez et vendez vos cryptos avec des frais affichÃ©s avant confirmation. Votre adresse e-mail est demandÃ©e dÃ¨s l’inscription.</Text>
               <View style={s.registerSecure}><Ionicons name="shield-checkmark" size={15} color="#A7F3D0" /><Text style={s.registerSecureText}>Aucun code SMS requis</Text></View>
             </View>
 
@@ -261,6 +268,22 @@ export default function RegisterScreen() {
                         style={s.addressInput}
                       />
                     </View>
+                  </View>
+
+                  <View style={{ marginBottom: 12 }}>
+                    <Text style={s.selectorLabel}>Adresse e-mail</Text>
+                    <TextInput
+                      value={email}
+                      onChangeText={setEmail}
+                      keyboardType="email-address"
+                      autoCapitalize="none"
+                      autoComplete="email"
+                      textContentType="emailAddress"
+                      placeholder="vous@exemple.com"
+                      placeholderTextColor={C.muted}
+                      accessibilityLabel="Adresse e-mail"
+                      style={s.addressInput}
+                    />
                   </View>
 
                   <View style={{ marginBottom: 12 }}>

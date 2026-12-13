@@ -881,12 +881,15 @@ app.post(
   asyncRoute(async (req, res) => {
     const nom = asText(req.body?.nom, 100);
     const prenom = asText(req.body?.prenom, 100);
+    const email = asText(req.body?.email, 254).trim().toLowerCase();
     const phone = asText(req.body?.phone || req.body?.numero, 40).replace(/\s+/g, '');
     const country = asText(req.body?.country || req.body?.pays || 'TG', 2).toUpperCase();
     const password = asText(req.body?.password || req.body?.motDePasse, 100);
     const telegramInitData = asText(req.body?.telegramInitData, 4096);
     const telegramUser = telegramInitData ? verifyTelegramInitData(telegramInitData) : null;
     if (telegramInitData && !telegramUser) return sendError(res, 401, 'Session Telegram invalide ou expiree');
+
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return sendError(res, 400, 'Adresse e-mail valide obligatoire');
 
     if (!nom || !prenom) return sendError(res, 400, 'Nom et prénom obligatoires');
     if (!/^\+[1-9]\d{7,14}$/.test(phone)) {
@@ -906,6 +909,10 @@ app.post(
     if (pool) {
       try {
         const result = await transaction(async client => {
+          const emailOwner = await client.query<{ id: string }>(
+            'SELECT id FROM users WHERE lower(email)=lower($1) AND phone IS DISTINCT FROM $2 LIMIT 1', [email, phone]
+          );
+          if (emailOwner.rowCount) throw Object.assign(new Error('Cette adresse e-mail est déjà utilisée.'), { statusCode: 409 });
           const existing = await client.query<{ id: string; status: string }>(
             'SELECT id,status FROM users WHERE phone=$1 FOR UPDATE', [phone]
           );
@@ -926,13 +933,13 @@ app.post(
           const id = existing.rowCount ? existing.rows[0].id : randomUUID();
           if (existing.rowCount) {
             await client.query(
-              "UPDATE users SET country=$2, display_name=$3, password_hash=$4, status='ACTIVE', phone_verified_at=NULL, telegram_user_id=COALESCE(telegram_user_id,$5), updated_at=now() WHERE id=$1",
-              [id, country, displayName, passwordHash, telegramUser?.id || null]
+              "UPDATE users SET email=$2, country=$3, display_name=$4, password_hash=$5, status='ACTIVE', phone_verified_at=NULL, telegram_user_id=COALESCE(telegram_user_id,$6), updated_at=now() WHERE id=$1",
+              [id, email, country, displayName, passwordHash, telegramUser?.id || null]
             );
           } else {
             await client.query(
-              "INSERT INTO users(id, phone, country, display_name, password_hash, status, phone_verified_at, telegram_user_id) VALUES($1, $2, $3, $4, $5, 'ACTIVE', NULL, $6)",
-              [id, phone, country, displayName, passwordHash, telegramUser?.id || null]
+              "INSERT INTO users(id, phone, email, country, display_name, password_hash, status, phone_verified_at, telegram_user_id) VALUES($1, $2, $3, $4, $5, $6, 'ACTIVE', NULL, $7)",
+              [id, phone, email, country, displayName, passwordHash, telegramUser?.id || null]
             );
           }
           const sessionTokens = await issueSessionTokens(id, req.ip, false, client);
@@ -940,7 +947,7 @@ app.post(
         });
         userId = result.id;
         tokens = result.sessionTokens;
-        user = { id: userId, phone, displayName, country, status: 'ACTIVE' };
+        user = { id: userId, phone, email, displayName, country, status: 'ACTIVE' };
       } catch (err: any) {
         if (err?.statusCode) return sendError(res, err.statusCode, err.message);
         if (err?.code === '23505') {
@@ -950,6 +957,8 @@ app.post(
       }
     } else {
       const existing = memoryUsers.get(phone);
+      const emailOwner = [...new Set(memoryUsers.values())].find(candidate => candidate.email?.toLowerCase() === email && candidate.phone !== phone);
+      if (emailOwner) return sendError(res, 409, 'Cette adresse e-mail est déjà utilisée.');
       if (existing && existing.status === 'ACTIVE') {
         return sendError(res, 409, 'Un compte actif existe deja avec ce numero de telephone');
       }
@@ -960,6 +969,7 @@ app.post(
       user = {
         id: userId,
         phone,
+        email,
         displayName,
         country,
         status: 'ACTIVE',

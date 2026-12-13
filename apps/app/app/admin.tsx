@@ -437,9 +437,6 @@ export default function AdminPage() {
                   title={`${String(row.dashboardGroup || 'Synthèse')} · ${String(row.status || row.kind || 'Total')}`}
                   subtitle={Object.entries(row).filter(([key]) => key !== 'dashboardGroup').map(([key, value]) => `${key}: ${String(value)}`).join(' · ')}
                 >
-                  {row.status === 'OPEN' && (
-                    <Action text="Clôturer le rapprochement" onPress={() => decide(`/v1/admin/reconciliations/${row.id}/resolve`, {})} />
-                  )}
                 </Card>
               ))}
 
@@ -718,7 +715,11 @@ export default function AdminPage() {
                   subtitle={`Écart constaté: ${String(row.difference)} · Période: ${String(row.period_start)} → ${String(
                     row.period_end
                   )}`}
-                />
+                >
+                  {row.status === 'OPEN' && (
+                    <Action text="Clôturer le rapprochement" onPress={() => decide(`/v1/admin/reconciliations/${row.id}/resolve`, {})} />
+                  )}
+                </Card>
               ))}
 
             {section === 'Audit' &&

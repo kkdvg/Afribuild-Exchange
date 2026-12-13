@@ -1473,7 +1473,7 @@ export default function Home() {
                       <View style={s.settingsDrawer}>
                         <Text style={s.settingsDrawerTitle}>Vérification manuelle de votre identité</Text>
                         {token ? (
-                          <KycPanel request={authFetch} latestCase={kycCase} onStatusChange={status => { setKycStatus(status); setKycCase({ status }); }} />
+                          <KycPanel request={authFetch} latestCase={kycCase} initialLegalName={userDisplayName} onStatusChange={status => { setKycStatus(status); setKycCase({ status }); }} />
                         ) : (
                           <Pressable
                             onPress={() => router.push('/login')}

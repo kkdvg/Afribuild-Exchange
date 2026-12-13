@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ActivityIndicator, Image, Pressable, Text, TextInput, View } from 'react-native';
 import * as ImagePicker from 'expo-image-picker';
 import { C, styles as s } from './styles';
@@ -17,12 +17,14 @@ export function KycPanel({
   request,
   latestCase,
   onStatusChange,
+  initialLegalName,
 }: {
   request: (path: string, init?: RequestInit) => Promise<Response>;
   latestCase: KycCase | null;
   onStatusChange: (status: string) => void;
+  initialLegalName?: string | null;
 }) {
-  const [legalName, setLegalName] = useState('');
+  const [legalName, setLegalName] = useState(initialLegalName || '');
   const [dateOfBirth, setDateOfBirth] = useState('');
   const [documentType, setDocumentType] = useState<'NATIONAL_ID' | 'PASSPORT' | 'DRIVER_LICENSE'>('NATIONAL_ID');
   const [consent, setConsent] = useState(false);
@@ -30,6 +32,10 @@ export function KycPanel({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+
+  useEffect(() => {
+    setLegalName(current => current || initialLegalName || '');
+  }, [initialLegalName]);
 
   async function pickDocument(kind: DocumentKind, source: 'camera' | 'library') {
     setError('');
@@ -134,7 +140,10 @@ export function KycPanel({
       )}
       <Text style={s.settingsDrawerText}>Saisissez les informations telles qu’elles apparaissent sur votre pièce officielle. Les photos sont chiffrées pendant leur stockage et accessibles uniquement à l’équipe conformité.</Text>
       <Text style={s.selectorLabel}>Nom légal complet</Text>
-      <TextInput value={legalName} onChangeText={setLegalName} autoCapitalize="words" placeholder="Nom et prénoms inscrits sur la pièce" placeholderTextColor={C.mutedLight} style={s.addressInput} />
+      <Text style={{ color: C.mutedLight, fontSize: 12, lineHeight: 18, marginBottom: 8 }}>
+        Vérifiez le nom prérempli et corrigez-le si nécessaire : il doit correspondre à celui indiqué sur votre pièce d’identité.
+      </Text>
+      <TextInput value={legalName} onChangeText={setLegalName} autoCapitalize="words" placeholder="Nom et prénoms inscrits sur la pièce" placeholderTextColor={C.mutedLight} accessibilityLabel="Nom légal figurant sur la pièce d’identité" style={s.addressInput} />
       <Text style={s.selectorLabel}>Date de naissance</Text>
       <TextInput value={dateOfBirth} onChangeText={setDateOfBirth} placeholder="AAAA-MM-JJ" placeholderTextColor={C.mutedLight} style={s.addressInput} />
 
