@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  KeyboardAvoidingView,
   Linking,
   Modal,
   Platform,
@@ -2097,8 +2098,8 @@ export default function Home() {
         {/* MODAL: ORDER TRACKING & RECEIPT */}
         {selectedOrder && (
           <Modal transparent animationType="fade" visible={!!selectedOrder} onRequestClose={() => setSelectedOrder(null)}>
-            <View style={s.modalOverlay}>
-              <View style={s.modalSheet}>
+            <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : 'height'} style={s.modalOverlay} keyboardVerticalOffset={Platform.OS === 'ios' ? 24 : 0}>
+              <View style={[s.modalSheet, { flexShrink: 1 }]}>
                 <View style={s.modalHeader}>
                   <Text style={s.modalTitle}>{t.orderReceipt}</Text>
                   <Pressable onPress={() => setSelectedOrder(null)} hitSlop={10}>
@@ -2106,6 +2107,7 @@ export default function Home() {
                   </Pressable>
                 </View>
 
+                <ScrollView keyboardShouldPersistTaps="handled" style={{ flexShrink: 1 }} contentContainerStyle={{ paddingBottom: 12 }}>
                 {/* Step-by-step progress */}
                 <View
                   style={{
@@ -2272,8 +2274,9 @@ export default function Home() {
                 <Pressable onPress={() => setSelectedOrder(null)} style={[s.primaryButton, s.quoteButton]}>
                   <Text style={s.primaryButtonText}>Fermer</Text>
                 </Pressable>
+                </ScrollView>
               </View>
-            </View>
+            </KeyboardAvoidingView>
           </Modal>
         )}
       </View>
