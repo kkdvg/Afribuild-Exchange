@@ -1,7 +1,7 @@
 # Afribuild-Exchange
 
 Plateforme d’échange de crypto-actifs pour l’Afrique de l’Ouest (XOF) avec livraison directe vers wallet externe :
-- **Achat de cryptos** via Mobile Money (T-Money, Moov Flooz, MTN MoMo, Wave) et carte bancaire.
+- **Achat de cryptos** via Wave, Moov, MTN MoMo et Orange Money.
 - **Vente de cryptos** vers Mobile Money.
 - **Prix du marché en direct** (cours CoinGecko / CryptoCompare convertis en XOF au taux fixe EUR/XOF BCEAO).
 
@@ -33,6 +33,7 @@ Interfaces partagées : **Site Web (Netlify)**, **Telegram Mini App (Vercel)** e
    - `MFA_ENCRYPTION_KEY` (64 caractères hexadécimaux = 32 octets)
    - `KYC_DOCUMENT_ENCRYPTION_KEY` (64 caractères hexadécimaux = clé dédiée aux justificatifs d’identité)
    - `BACKOFFICE_USERNAME` et `BACKOFFICE_PASSWORD` (identifiants de la page d’administration)
+   - `PAYMENT_RECEIVER_WAVE`, `PAYMENT_RECEIVER_MOOV`, `PAYMENT_RECEIVER_MOMO`, `PAYMENT_RECEIVER_ORANGE` et leurs variantes `PAYMENT_RECEIVER_NAME_*` (destinataires des achats Mobile Money ; requis avant achat réel)
    - `OTP_PROVIDER_URL` et `OTP_PROVIDER_TOKEN` (obligatoires en production pour envoyer les codes OTP de connexion)
    - `TELEGRAM_BOT_TOKEN` (pour la Mini App Telegram)
    - `SUPABASE_URL` et `SUPABASE_ANON_KEY` (pour valider les liens de confirmation e-mail sur l’API Render)

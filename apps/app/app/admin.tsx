@@ -64,6 +64,8 @@ export default function AdminPage() {
   const [externalReference, setExternalReference] = useState('');
   const [kycDocuments, setKycDocuments] = useState<Record<string, KycDocument[]>>({});
   const [kycDocumentsLoading, setKycDocumentsLoading] = useState<string | null>(null);
+  const [paymentProofs, setPaymentProofs] = useState<Record<string, { mimeType: string; base64: string }>>({});
+  const [paymentProofLoading, setPaymentProofLoading] = useState<string | null>(null);
   const [kycChecks, setKycChecks] = useState<Record<string, KycChecks>>({});
   const [notice, setNotice] = useState('');
   const [ticketMessages, setTicketMessages] = useState<Record<string, Record<string, unknown>[]>>({});
@@ -220,10 +222,14 @@ export default function AdminPage() {
     try {
       await adminApi(pending.path, {
         method: 'POST',
-        body: JSON.stringify({ ...pending.payload, reason: reason.trim(), ...(String(pending.payload.action || '') === 'fiat_paid' ? { externalReference: externalReference.trim() } : {}) }),
+        body: JSON.stringify({ ...pending.payload, reason: reason.trim(), ...(['fiat_paid', 'crypto_sent'].includes(String(pending.payload.action || '')) ? { externalReference: externalReference.trim() } : {}) }),
       });
       setPending(null);
-      setNotice(String(pending.payload.action || '') === 'crypto_received'
+      setNotice(String(pending.payload.action || '') === 'payment_received'
+        ? 'Paiement vérifié et enregistré. Vous pouvez procéder à l’envoi crypto.'
+        : String(pending.payload.action || '') === 'crypto_sent'
+          ? 'Hash d’envoi crypto enregistré et journalisé.'
+        : String(pending.payload.action || '') === 'crypto_received'
         ? 'Réception crypto confirmée et journalisée.'
         : String(pending.payload.action || '') === 'fiat_paid'
           ? 'Paiement fiat enregistré avec sa référence.'
@@ -233,6 +239,19 @@ export default function AdminPage() {
       setRefresh(v => v + 1);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Erreur de communication avec l’API');
+    }
+  }
+
+  async function loadPaymentProof(id: string) {
+    setPaymentProofLoading(id);
+    setError('');
+    try {
+      const data = await adminApi(`/v1/admin/orders/${id}/payment-proof`);
+      setPaymentProofs(current => ({ ...current, [id]: { mimeType: data.mimeType, base64: data.base64 } }));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Chargement de la capture impossible');
+    } finally {
+      setPaymentProofLoading(null);
     }
   }
 
@@ -447,7 +466,9 @@ export default function AdminPage() {
                 <Text style={{ fontSize: 12, color: C.muted, marginTop: 4 }}>
                   Vérifiez les informations de la transaction. Chaque action est enregistrée dans le journal d’audit.
                 </Text>
-                {String(pending.payload.action || '') === 'fiat_paid' && (
+                {['fiat_paid', 'crypto_sent'].includes(String(pending.payload.action || '')) && (
+                  <>
+                  <Text style={adminLabel}>{String(pending.payload.action || '') === 'crypto_sent' ? 'HASH DE TRANSACTION ON-CHAIN' : 'RÉFÉRENCE DU PAIEMENT MOBILE MONEY'}</Text>
                   <TextInput
                     value={externalReference}
                     onChangeText={setExternalReference}
@@ -456,6 +477,7 @@ export default function AdminPage() {
                     placeholderTextColor={C.muted}
                     style={{ height: 46, borderWidth: 1, borderColor: C.line, borderRadius: 10, paddingHorizontal: 14, marginTop: 10, fontSize: 13, color: C.ink }}
                   />
+                  </>
                 )}
                 <TextInput
                   value={reason}
@@ -482,13 +504,13 @@ export default function AdminPage() {
                   </Pressable>
                   <Pressable
                     onPress={() => void confirmDecision()}
-                    disabled={!reason.trim() || (String(pending.payload.action || '') === 'fiat_paid' && !externalReference.trim())}
+                    disabled={!reason.trim() || (['fiat_paid', 'crypto_sent'].includes(String(pending.payload.action || '')) && !externalReference.trim())}
                     style={{
                       backgroundColor: C.green,
                       paddingHorizontal: 16,
                       paddingVertical: 12,
                       borderRadius: 10,
-                      opacity: reason.trim() && (String(pending.payload.action || '') !== 'fiat_paid' || externalReference.trim()) ? 1 : 0.55,
+                      opacity: reason.trim() && (!['fiat_paid', 'crypto_sent'].includes(String(pending.payload.action || '')) || externalReference.trim()) ? 1 : 0.55,
                     }}
                   >
                     <Text style={{ fontSize: 12, fontWeight: '800', color: '#FFFFFF' }}>Confirmer et consigner</Text>
@@ -537,6 +559,22 @@ export default function AdminPage() {
                   }`}
                   subtitle={`Créé le ${String(row.created_at || '—').slice(0, 16)} · Réf. ${String(row.id).slice(0, 14)}`}
                 >
+                  {row.kind === 'buy' && (
+                    <View style={{ backgroundColor: '#F8FAF9', borderWidth: 1, borderColor: '#E2EAE6', borderRadius: 12, padding: 12, marginTop: 8 }}>
+                      <Text style={{ color: C.ink, fontSize: 13, fontWeight: '900' }}>{formatFiat(Number(row.fiat_amount || 0))} XOF · {String(row.crypto_asset || '')} {formatCryptoUnits(row.crypto_amount, row.crypto_asset, row.crypto_network)}</Text>
+                      <Text style={{ color: C.muted, fontSize: 11, marginTop: 5 }}>Réseau {String(row.crypto_network || '—')} · Client {String(row.customer_email || row.customer_phone || '—')}</Text>
+                      <Text selectable style={{ color: C.greenDark, fontSize: 11, marginTop: 6 }}>Adresse de réception : {String(row.receive_address || 'absente')}</Text>
+                      <Text style={{ color: C.muted, fontSize: 11, marginTop: 6 }}>Paiement : {row.fiat_settled ? 'vérifié' : row.payment_proof_submitted ? 'capture soumise · à vérifier' : 'capture manquante'} · Crypto : {row.crypto_delivered ? 'envoi consigné' : 'non envoyée'}</Text>
+                      {!!row.payment_proof_submitted && (
+                        <>
+                          <Action text={paymentProofLoading === String(row.id) ? 'Chargement…' : 'Afficher la capture de paiement'} onPress={() => void loadPaymentProof(String(row.id))} />
+                          {!!paymentProofs[String(row.id)] && <Image source={{ uri: `data:${paymentProofs[String(row.id)].mimeType};base64,${paymentProofs[String(row.id)].base64}` }} resizeMode="contain" style={{ width: '100%', height: 260, marginTop: 8, backgroundColor: '#FFFFFF', borderRadius: 8 }} />}
+                        </>
+                      )}
+                      {!!row.payment_proof_submitted && !row.fiat_settled && <Action text="Confirmer le paiement reçu" onPress={() => decide(`/v1/admin/orders/${row.id}/buy-action`, { action: 'payment_received' })} />}
+                      {!!row.fiat_settled && !row.crypto_delivered && <Action text="Confirmer l’envoi crypto" onPress={() => decide(`/v1/admin/orders/${row.id}/buy-action`, { action: 'crypto_sent' })} />}
+                    </View>
+                  )}
                   {row.kind === 'sell' && (
                     <View style={{ backgroundColor: '#F8FAF9', borderWidth: 1, borderColor: '#E2EAE6', borderRadius: 12, padding: 12, marginTop: 8 }}>
                       <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>

@@ -643,6 +643,25 @@ async function sendSupabaseSignupConfirmation(email: string, displayName: string
 }
 
 // ─── Public / Discovery ───────────────────────────────────────────────────────
+function buildPaymentInstructions(methodId: unknown, amountXof: unknown, reference: unknown, live: boolean) {
+  const method = PAYMENT_METHODS.find(item => item.id === methodId);
+  if (!method) return null;
+  const recipient = asText(process.env[`PAYMENT_RECEIVER_${method.id}`], 80) || null;
+  const recipientName = asText(process.env[`PAYMENT_RECEIVER_NAME_${method.id}`], 100) || null;
+  const amount = Number(amountXof) || 0;
+  return {
+    provider: method.name,
+    ussd: method.ussdHint,
+    recipient: live ? recipient : null,
+    recipientName: live ? recipientName : null,
+    amountXof: amount,
+    reference: String(reference || ''),
+    note: live
+      ? `Envoyez exactement ${amount} XOF via ${method.name} au destinataire affiché et indiquez la référence.`
+      : 'Mode simulation : aucun paiement réel ne doit être envoyé.',
+  };
+}
+
 app.get('/', (_req, res) => {
   res.json({
     service: 'afribuild-exchange-api',
@@ -2020,19 +2039,14 @@ app.post(
     }
 
     const method = PAYMENT_METHODS.find(m => m.id === paymentMethod) || PAYMENT_METHODS[0];
+    const paymentReference = `AFB-${key.slice(-6).toUpperCase()}`;
+    const paymentInstructions = kind === 'buy'
+      ? buildPaymentInstructions(method.id, amount, paymentReference, realOpsEnabled)
+      : null;
+    if (kind === 'buy' && realOpsEnabled && !paymentInstructions?.recipient) {
+      return sendError(res, 503, `Le numéro destinataire ${method.name} n’est pas configuré sur le serveur.`);
+    }
     const initialStatus = kind === 'buy' ? 'AWAITING_PAYMENT' : 'AWAITING_CRYPTO';
-    const paymentInstructions =
-      kind === 'buy'
-        ? {
-            provider: method.name,
-            ussd: method.ussdHint,
-            amountXof: amount,
-            reference: `AFB-${key.slice(-6).toUpperCase()}`,
-            note: realOpsEnabled
-              ? `Payez ${amount} XOF via ${method.name} (${method.ussdHint}) avec la référence indiquée.`
-              : `Mode simulation : aucune instruction de débit Mobile Money réel n’est générée.`,
-          }
-        : null;
 
     if (!pool) {
       if (isProduction) return sendError(res, 503, 'Base de données obligatoire');
@@ -2138,7 +2152,7 @@ app.post(
           id,
           initialStatus,
           req.user!.id,
-          JSON.stringify({ mode: effectiveMode, paymentMethod: method.id, payoutPhone, payoutName, network: orderAsset!.network }),
+          JSON.stringify({ mode: effectiveMode, paymentMethod: method.id, paymentReference, payoutPhone, payoutName, network: orderAsset!.network }),
         ]
       );
       const resultOrder = {
@@ -2171,10 +2185,21 @@ app.get(
     }
     const limit = Math.max(1, Math.min(100, Number(req.query.limit) || 20));
     const r = await query(
-      'SELECT o.id,o.kind,o.status,o.mode,o.fiat_currency,o.fiat_amount,o.crypto_asset,o.crypto_network,o.target_asset,o.crypto_amount,o.source_crypto_amount,o.receive_address,o.receive_memo,o.deposit_address,o.created_at,o.updated_at,(SELECT b.tx_hash FROM blockchain_events b WHERE b.order_id=o.id ORDER BY b.created_at DESC LIMIT 1) AS tx_hash FROM orders o WHERE o.user_id=$1 ORDER BY o.created_at DESC LIMIT $2',
+      `SELECT o.id,o.kind,o.status,o.mode,o.fiat_currency,o.fiat_amount,o.crypto_asset,o.crypto_network,o.target_asset,o.crypto_amount,o.source_crypto_amount,o.receive_address,o.receive_memo,o.deposit_address,o.created_at,o.updated_at,
+        (SELECT b.tx_hash FROM blockchain_events b WHERE b.order_id=o.id ORDER BY b.created_at DESC LIMIT 1) AS tx_hash,
+        (SELECT e.details->>'paymentMethod' FROM order_events e WHERE e.order_id=o.id AND e.event_type='ORDER_CREATED' ORDER BY e.created_at LIMIT 1) AS payment_method,
+        (SELECT e.details->>'paymentReference' FROM order_events e WHERE e.order_id=o.id AND e.event_type='ORDER_CREATED' ORDER BY e.created_at LIMIT 1) AS payment_reference
+        ,EXISTS(SELECT 1 FROM buy_payment_proofs bp WHERE bp.order_id=o.id) AS payment_proof_submitted
+       FROM orders o WHERE o.user_id=$1 ORDER BY o.created_at DESC LIMIT $2`,
       [req.user!.id, limit]
     );
-    res.json({ items: r.rows, nextCursor: null });
+    const items = r.rows.map(row => ({
+      ...row,
+      payment_instructions: row.kind === 'buy'
+        ? buildPaymentInstructions(row.payment_method, row.fiat_amount, row.payment_reference || `AFB-${String(row.id).slice(0, 6).toUpperCase()}`, row.mode === 'live')
+        : null,
+    }));
+    res.json({ items, nextCursor: null });
   })
 );
 
@@ -2207,8 +2232,17 @@ app.get(
         req.params.id,
       ]),
     ]);
+    const createdEvent = events.rows.find((event: any) => event.event_type === 'ORDER_CREATED');
     res.json({
       ...r.rows[0],
+      payment_instructions: r.rows[0].kind === 'buy'
+        ? buildPaymentInstructions(
+            createdEvent?.details?.paymentMethod,
+            r.rows[0].fiat_amount,
+            createdEvent?.details?.paymentReference || `AFB-${String(r.rows[0].id).slice(0, 6).toUpperCase()}`,
+            r.rows[0].mode === 'live'
+          )
+        : null,
       events: events.rows,
       payments: payments.rows,
       blockchain: chain.rows,
@@ -2274,6 +2308,37 @@ app.post(
       if (e.statusCode) return sendError(res, e.statusCode, e.message || 'Impossible d’enregistrer le hash');
       throw error;
     }
+  })
+);
+
+app.post(
+  '/v1/orders/:id/payment-proof',
+  auth,
+  express.json({ type: 'application/vnd.afribuild.payment-proof', limit: '6mb' }),
+  asyncRoute(async (req, res) => {
+    if (!pool) return sendError(res, 503, 'Base de données requise');
+    const mimeType = asText(req.body?.mimeType, 40);
+    const base64 = typeof req.body?.base64 === 'string' ? req.body.base64 : '';
+    if (!['image/jpeg', 'image/png'].includes(mimeType) || !base64 || base64.length > 5_600_000 || !/^[A-Za-z0-9+/]+={0,2}$/.test(base64)) {
+      return sendError(res, 400, 'Capture invalide (JPEG ou PNG, 4 Mo maximum)');
+    }
+    const data = Buffer.from(base64, 'base64');
+    if (!data.length || data.length > 4 * 1024 * 1024) return sendError(res, 400, 'Capture trop volumineuse');
+    const owned = await query<{ kind: string; status: string }>('SELECT kind,status FROM orders WHERE id=$1 AND user_id=$2', [req.params.id, req.user!.id]);
+    if (!owned.rowCount) return sendError(res, 404, 'Ordre introuvable');
+    if (owned.rows[0].kind !== 'buy' || !['AWAITING_PAYMENT', 'UNDER_REVIEW'].includes(owned.rows[0].status)) return sendError(res, 409, 'Cette commande ne peut plus recevoir de capture de paiement');
+    const encryptionKey = kycDocumentEncryptionKey();
+    if (!encryptionKey) return sendError(res, 503, 'Chiffrement des justificatifs indisponible');
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', encryptionKey, iv);
+    const ciphertext = Buffer.concat([cipher.update(data), cipher.final()]);
+    try {
+      await query('INSERT INTO buy_payment_proofs(id,order_id,user_id,mime_type,ciphertext,iv,auth_tag,content_sha256) VALUES($1,$2,$3,$4,$5,$6,$7,$8)', [randomUUID(), req.params.id, req.user!.id, mimeType, ciphertext, iv, cipher.getAuthTag(), sha(data.toString('base64'))]);
+    } catch (error: any) {
+      if (error?.code === '23505') return sendError(res, 409, 'Une capture a déjà été soumise pour cette commande');
+      throw error;
+    }
+    res.status(201).json({ submitted: true });
   })
 );
 
@@ -2678,13 +2743,16 @@ app.get(
     const status = asText(req.query.status, 30);
     const { limit, offset } = getPagination(req);
     const r = await query(
-      `SELECT o.id,o.user_id,o.kind,o.country,o.status,o.mode,o.fiat_amount,o.fiat_currency,o.crypto_asset,o.crypto_network,o.source_crypto_amount,o.deposit_address,o.created_at,
+      `SELECT o.id,o.user_id,o.kind,o.country,o.status,o.mode,o.fiat_amount,o.fiat_currency,o.crypto_asset,o.crypto_network,o.crypto_amount,o.source_crypto_amount,o.receive_address,o.deposit_address,o.created_at,
         u.phone AS customer_phone,u.email AS customer_email,
         oe.details->>'payoutPhone' AS payout_phone,oe.details->>'payoutName' AS payout_name,
         (SELECT b.tx_hash FROM blockchain_events b WHERE b.order_id=o.id ORDER BY b.created_at DESC LIMIT 1) AS tx_hash,
         (SELECT b.status FROM blockchain_events b WHERE b.order_id=o.id ORDER BY b.created_at DESC LIMIT 1) AS blockchain_status,
         EXISTS(SELECT 1 FROM order_proofs p WHERE p.order_id=o.id AND p.proof_type='CRYPTO_RECEIVED') AS crypto_received,
         EXISTS(SELECT 1 FROM order_proofs p WHERE p.order_id=o.id AND p.proof_type='FIAT_PAID') AS fiat_paid,
+        EXISTS(SELECT 1 FROM buy_payment_proofs bp WHERE bp.order_id=o.id) AS payment_proof_submitted,
+        EXISTS(SELECT 1 FROM order_proofs p WHERE p.order_id=o.id AND p.proof_type='FIAT_SETTLED') AS fiat_settled,
+        EXISTS(SELECT 1 FROM order_proofs p WHERE p.order_id=o.id AND p.proof_type='CRYPTO_DELIVERED') AS crypto_delivered,
         EXISTS(SELECT 1 FROM reconciliation_order_links l JOIN reconciliations r ON r.id=l.reconciliation_id WHERE l.order_id=o.id AND r.status='MATCHED') AS has_matched_reconciliation
        FROM orders o LEFT JOIN users u ON u.id=o.user_id
        LEFT JOIN LATERAL (SELECT details FROM order_events WHERE order_id=o.id AND event_type='ORDER_CREATED' ORDER BY created_at LIMIT 1) oe ON true
@@ -2692,6 +2760,76 @@ app.get(
       [status, limit, offset]
     );
     res.json({ items: r.rows, limit, offset });
+  })
+);
+
+app.get(
+  '/v1/admin/orders/:id/payment-proof',
+  auth,
+  internal,
+  requireRoles('payments', 'supervisor', 'admin'),
+  asyncRoute(async (req, res) => {
+    if (!pool) return sendError(res, 503, 'Base de données requise');
+    const result = await query<{ mime_type: string; ciphertext: Buffer; iv: Buffer; auth_tag: Buffer }>('SELECT bp.mime_type,bp.ciphertext,bp.iv,bp.auth_tag FROM buy_payment_proofs bp JOIN orders o ON o.id=bp.order_id WHERE bp.order_id=$1 AND o.kind=\'buy\'', [req.params.id]);
+    if (!result.rowCount) return sendError(res, 404, 'Capture de paiement introuvable');
+    try {
+      const key = kycDocumentEncryptionKey();
+      if (!key) throw new Error('missing key');
+      const decipher = createDecipheriv('aes-256-gcm', key, result.rows[0].iv);
+      decipher.setAuthTag(result.rows[0].auth_tag);
+      const data = Buffer.concat([decipher.update(result.rows[0].ciphertext), decipher.final()]);
+      res.json({ mimeType: result.rows[0].mime_type, base64: data.toString('base64') });
+    } catch {
+      return sendError(res, 503, 'Clé de déchiffrement des justificatifs indisponible');
+    }
+  })
+);
+
+app.post(
+  '/v1/admin/orders/:id/buy-action',
+  auth,
+  internal,
+  requireRoles('payments', 'crypto', 'supervisor', 'admin'),
+  asyncRoute(async (req, res) => {
+    if (!pool) return sendError(res, 503, 'Base de données requise');
+    const action = asText(req.body?.action, 30);
+    const reason = asText(req.body?.reason, 500);
+    const txHash = asText(req.body?.externalReference, 160);
+    if (!reason || !['payment_received', 'crypto_sent'].includes(action)) return sendError(res, 400, 'Action et motif requis');
+    if (action === 'crypto_sent' && !/^(?:0x)?[A-Za-z0-9_-]{32,128}$/.test(txHash)) return sendError(res, 400, 'Hash de transaction blockchain requis');
+    try {
+      const result = await transaction(async client => {
+        const found = await client.query('SELECT id,kind,status,crypto_asset,crypto_network,receive_address FROM orders WHERE id=$1 FOR UPDATE', [req.params.id]);
+        if (!found.rowCount || found.rows[0].kind !== 'buy') throw Object.assign(new Error('Commande d’achat introuvable'), { statusCode: 404 });
+        const order = found.rows[0];
+        const proofs = await client.query<{ proof_type: string }>('SELECT proof_type FROM order_proofs WHERE order_id=$1', [order.id]);
+        const proofSet = new Set(proofs.rows.map(row => row.proof_type));
+        let nextStatus = String(order.status);
+        let ref = action === 'crypto_sent' ? txHash : `manual-payment-${order.id}`;
+        if (action === 'payment_received') {
+          const image = await client.query('SELECT id FROM buy_payment_proofs WHERE order_id=$1', [order.id]);
+          if (!image.rowCount) throw Object.assign(new Error('Consultez la capture soumise avant de confirmer le paiement'), { statusCode: 409 });
+          if (proofSet.has('FIAT_SETTLED')) throw Object.assign(new Error('Paiement déjà confirmé'), { statusCode: 409 });
+          await client.query("INSERT INTO order_proofs(id,order_id,proof_type,source,external_reference,proof_digest,verified_at) SELECT $1,$2,'FIAT_SETTLED','manual_admin',bp.id::text,bp.content_sha256,now() FROM buy_payment_proofs bp WHERE bp.order_id=$2", [randomUUID(), order.id]);
+          nextStatus = 'UNDER_REVIEW';
+        } else {
+          if (!proofSet.has('FIAT_SETTLED')) throw Object.assign(new Error('Confirmez le paiement après vérification de la capture'), { statusCode: 409 });
+          if (proofSet.has('CRYPTO_DELIVERED')) throw Object.assign(new Error('Envoi crypto déjà enregistré'), { statusCode: 409 });
+          if (!order.receive_address) throw Object.assign(new Error('Adresse de réception absente'), { statusCode: 409 });
+          await client.query("INSERT INTO order_proofs(id,order_id,proof_type,source,external_reference,proof_digest,verified_at) VALUES($1,$2,'CRYPTO_DELIVERED','manual_admin',$3,$4,now())", [randomUUID(), order.id, txHash, sha(txHash)]);
+          nextStatus = 'EXECUTING';
+        }
+        await client.query('UPDATE orders SET status=$2,updated_at=now() WHERE id=$1', [order.id, nextStatus]);
+        await client.query('INSERT INTO order_events(id,order_id,event_type,old_status,new_status,actor_id,details) VALUES($1,$2,$3,$4,$5,$6,$7)', [randomUUID(), order.id, `BUY_${action.toUpperCase()}`, order.status, nextStatus, req.user!.id, JSON.stringify({ reason, externalReference: ref, asset: order.crypto_asset, network: order.crypto_network, receiveAddress: order.receive_address })]);
+        await client.query('INSERT INTO audit_logs(id,actor_id,action,resource_type,resource_id,reason,correlation_id) VALUES($1,$2,$3,\'order\',$4,$5,$6)', [randomUUID(), req.user!.id, `BUY_${action.toUpperCase()}`, order.id, reason, req.correlationId]);
+        return { id: order.id, status: nextStatus, fiatSettled: action === 'payment_received' || proofSet.has('FIAT_SETTLED'), cryptoDelivered: action === 'crypto_sent' || proofSet.has('CRYPTO_DELIVERED') };
+      });
+      return res.json(result);
+    } catch (error: any) {
+      if (error?.statusCode) return sendError(res, error.statusCode, error.message);
+      if (error?.code === '23505') return sendError(res, 409, 'Cette preuve a déjà été enregistrée');
+      throw error;
+    }
   })
 );
 

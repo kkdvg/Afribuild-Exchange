@@ -15,6 +15,7 @@ import {
 import { Stack, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import * as Clipboard from 'expo-clipboard';
+import * as ImagePicker from 'expo-image-picker';
 import {
   ASSETS,
   PAYMENT_METHODS,
@@ -151,6 +152,8 @@ export default function Home() {
   const [transactionHash, setTransactionHash] = useState('');
   const [transactionHashBusy, setTransactionHashBusy] = useState(false);
   const [transactionHashError, setTransactionHashError] = useState('');
+  const [paymentProofBusy, setPaymentProofBusy] = useState(false);
+  const [paymentProofNotice, setPaymentProofNotice] = useState('');
   const [activityFilter, setActivityFilter] = useState<'all' | 'buy' | 'sell'>('all');
 
   // Settings Accordion State
@@ -211,6 +214,32 @@ export default function Home() {
       setTransactionHashError(error instanceof Error ? error.message : 'Impossible d’enregistrer le hash');
     } finally {
       setTransactionHashBusy(false);
+    }
+  }
+
+  async function submitBuyPaymentProof() {
+    if (!selectedOrder) return;
+    setPaymentProofBusy(true);
+    setPaymentProofNotice('');
+    try {
+      const picked = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], allowsEditing: false, base64: true, quality: 0.72 });
+      if (picked.canceled || !picked.assets[0]?.base64) return;
+      const asset = picked.assets[0];
+      const base64 = asset.base64!;
+      if (base64.length > 5_600_000) throw new Error('Image trop volumineuse. Choisissez une capture plus légère.');
+      const response = await authFetch(`/v1/orders/${encodeURIComponent(String(selectedOrder.id))}/payment-proof`, {
+        method: 'POST', headers: { 'Content-Type': 'application/vnd.afribuild.payment-proof' },
+        body: JSON.stringify({ mimeType: asset.mimeType === 'image/png' ? 'image/png' : 'image/jpeg', base64 }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Impossible de soumettre la capture');
+      setSelectedOrder({ ...selectedOrder, payment_proof_submitted: true });
+      setOrders(current => current.map(order => order.id === selectedOrder.id ? { ...order, payment_proof_submitted: true } : order));
+      setPaymentProofNotice('Capture envoyée. Le paiement sera vérifié par notre équipe.');
+    } catch (error) {
+      setPaymentProofNotice(error instanceof Error ? error.message : 'Impossible de soumettre la capture');
+    } finally {
+      setPaymentProofBusy(false);
     }
   }
 
@@ -1110,7 +1139,7 @@ export default function Home() {
 
                       <View style={s.tradeSummaryRow}>
                         <Text style={s.tradeSummaryLabel}>
-                          {`${paymentMethod.id === 'CARD' ? 'Frais carte' : `Frais Mobile Money · ${paymentMethod.name}`} (${paymentMethod.feePercent}%)`}
+                          {`Frais Mobile Money · ${paymentMethod.name} (${paymentMethod.feePercent}%)`}
                         </Text>
                         <Text style={s.tradeSummaryHighlight}>
                           {liveQuote ? `${formatXof(liveQuote.feeFiat)} XOF` : '—'}
@@ -1856,7 +1885,7 @@ export default function Home() {
                         </View>
                         <View style={s.settingsRowContent}>
                           <Text style={s.settingsRowTitle}>Franc CFA (XOF)</Text>
-                          <Text style={s.settingsRowDesc}>Mobile Money · T-Money / Flooz / MoMo / Wave</Text>
+                          <Text style={s.settingsRowDesc}>Mobile Money · Wave / Moov / MTN MoMo / Orange Money</Text>
                         </View>
                         <Text style={{ fontSize: 12, fontWeight: '800', color: C.green }}>Fiat</Text>
                       </Pressable>
@@ -1955,7 +1984,7 @@ export default function Home() {
                     </Text>
                   </View>
                   <View style={s.quoteRow}>
-                    <Text style={s.quoteLabel}>{paymentMethod.id === 'CARD' ? `Frais carte (${paymentMethod.feePercent}%)` : `Frais Mobile Money (${paymentMethod.feePercent}%)`}</Text>
+                    <Text style={s.quoteLabel}>{`Frais Mobile Money (${paymentMethod.feePercent}%)`}</Text>
                     <Text style={s.quoteValue}>{formatXof(liveQuote.feeFiat)} XOF</Text>
                   </View>
                   {!!liveQuote.networkFeeAmount && !!liveQuote.networkFeeAsset && (
@@ -2098,12 +2127,35 @@ export default function Home() {
                     <Text style={s.depositTitle}>
                       Instructions de paiement · {String(selectedOrder.payment_instructions.provider || '')}
                     </Text>
+                    {!!selectedOrder.payment_instructions.recipient && (
+                      <>
+                        <Text style={{ fontSize: 11, color: C.muted, marginTop: 7 }}>Envoyer à{selectedOrder.payment_instructions.recipientName ? ` · ${String(selectedOrder.payment_instructions.recipientName)}` : ''}</Text>
+                        <Text selectable style={s.depositAddress}>{String(selectedOrder.payment_instructions.recipient)}</Text>
+                        <Pressable
+                          onPress={() => void copyDepositAddress(String(selectedOrder.id), String(selectedOrder.payment_instructions.recipient))}
+                          accessibilityRole="button"
+                          style={[s.primaryButton, { alignSelf: 'flex-start', minHeight: 40, marginTop: 8, paddingHorizontal: 12 }]}
+                        >
+                          <Ionicons name={copiedDepositAddressFor === String(selectedOrder.id) ? 'checkmark' : 'copy-outline'} size={15} color={C.limeDark} />
+                          <Text style={s.primaryButtonText}>{copiedDepositAddressFor === String(selectedOrder.id) ? 'Numéro copié' : 'Copier le numéro'}</Text>
+                        </Pressable>
+                        <Text style={{ fontSize: 12, fontWeight: '900', color: C.ink, marginTop: 10 }}>Montant à envoyer : {formatXof(Number(selectedOrder.payment_instructions.amountXof || selectedOrder.fiat_amount || 0))} XOF</Text>
+                      </>
+                    )}
                     <Text style={{ fontSize: 12, color: C.ink, marginTop: 2 }}>
                       Référence : <Text style={{ fontWeight: '900' }}>{String(selectedOrder.payment_instructions.reference)}</Text>
                     </Text>
                     <Text style={{ fontSize: 12, color: C.muted, marginTop: 4, lineHeight: 17 }}>
                       {String(selectedOrder.payment_instructions.note)}
                     </Text>
+                    {selectedOrder.payment_proof_submitted ? (
+                      <Text style={{ fontSize: 12, fontWeight: '800', color: C.green, marginTop: 12 }}>Capture soumise · en attente de vérification</Text>
+                    ) : (
+                      <Pressable onPress={() => void submitBuyPaymentProof()} disabled={paymentProofBusy} style={[s.primaryButton, { alignSelf: 'flex-start', marginTop: 12, opacity: paymentProofBusy ? 0.6 : 1 }]}>
+                        <Text style={s.primaryButtonText}>{paymentProofBusy ? 'Envoi de la capture…' : 'Joindre la capture du paiement'}</Text>
+                      </Pressable>
+                    )}
+                    {!!paymentProofNotice && <Text style={{ fontSize: 11, color: C.muted, marginTop: 7 }}>{paymentProofNotice}</Text>}
                   </View>
                 )}
 

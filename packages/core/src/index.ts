@@ -34,7 +34,7 @@ export const ASSETS: Asset[] = [
   { symbol: 'DOGE', name: 'Dogecoin', glyph: 'Ð', priceXof: 160, decimals: 8, displayDecimals: 2, network: 'Dogecoin', badgeColor: '#C2A633', iconName: 'paw-outline', coingeckoId: 'dogecoin' },
 ];
 
-export type PaymentMethodId = 'TMONEY' | 'FLOOZ' | 'MOMO' | 'WAVE' | 'CARD';
+export type PaymentMethodId = 'WAVE' | 'MOOV' | 'MOMO' | 'ORANGE';
 export type PaymentMethod = {
   id: PaymentMethodId;
   name: string;
@@ -47,11 +47,10 @@ export type PaymentMethod = {
 };
 
 export const PAYMENT_METHODS: PaymentMethod[] = [
-  { id: 'TMONEY', name: 'T-Money', subname: 'TogoCom', operator: 'Togo Telecom', country: 'TG', feePercent: 1.6, badgeColor: '#008542', ussdHint: '*145#' },
-  { id: 'FLOOZ', name: 'Moov Flooz', subname: 'Moov Africa', operator: 'Moov Africa', country: 'TG', feePercent: 1.6, badgeColor: '#004B9B', ussdHint: '*155#' },
-  { id: 'MOMO', name: 'MTN MoMo', subname: 'MTN Mobile Money', operator: 'MTN', country: 'UEMOA', feePercent: 1.6, badgeColor: '#FFCC00', ussdHint: '*133#' },
-  { id: 'WAVE', name: 'Wave Mobile Money', subname: 'Région UEMOA', operator: 'Wave', country: 'UEMOA', feePercent: 1.6, badgeColor: '#1DC4FF', ussdHint: 'App Wave' },
-  { id: 'CARD', name: 'Carte Bancaire', subname: 'Visa / Mastercard', operator: 'Banque', country: 'ALL', feePercent: 2.5, badgeColor: '#1A1F36', ussdHint: '3D Secure' },
+  { id: 'WAVE', name: 'Wave', subname: 'Wave Money', operator: 'Wave', country: 'UEMOA', feePercent: 1.6, badgeColor: '#1DC4FF', ussdHint: 'Application Wave' },
+  { id: 'MOOV', name: 'Moov', subname: 'Moov Money', operator: 'Moov Africa', country: 'UEMOA', feePercent: 1.6, badgeColor: '#004B9B', ussdHint: 'Application Moov Money' },
+  { id: 'MOMO', name: 'MTN MoMo', subname: 'MTN Mobile Money', operator: 'MTN', country: 'UEMOA', feePercent: 1.6, badgeColor: '#FFCC00', ussdHint: 'Application MTN MoMo' },
+  { id: 'ORANGE', name: 'Orange Money', subname: 'Orange Money', operator: 'Orange', country: 'UEMOA', feePercent: 1.6, badgeColor: '#F58220', ussdHint: 'Application Orange Money' },
 ];
 
 export type Quote = {
