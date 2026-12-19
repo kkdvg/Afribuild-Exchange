@@ -1909,7 +1909,7 @@ app.post(
       quote = createSellQuote(cryptoAmount, asset, method.feePercent, realOpsEnabled ? 'live' : 'demo', livePriceXof);
       if (!quote) return sendError(res, 400, 'Devis crypto invalide');
       fiatAmount = quote.estimatedFiat!;
-      if (fiatAmount > 5_000_000) return sendError(res, 400, 'Montant supérieur au plafond journalier (5 000 000 XOF)');
+      if (fiatAmount > 1_000_000) return sendError(res, 400, 'Le montant net de vente dépasse le plafond de 1 000 000 XOF');
     }
 
     if (!pool) {
@@ -2121,6 +2121,10 @@ app.post(
       );
       if (!q.rowCount) throw new Error('Devis absent ou expiré');
       const quote = q.rows[0];
+      const cappedFiatValue = kind === 'buy' ? Number(quote.fiat_amount) : Number(quote.estimated_fiat);
+      if (!Number.isFinite(cappedFiatValue) || cappedFiatValue > 1_000_000) {
+        throw new Error('Le plafond par opération est de 1 000 000 XOF');
+      }
       const fiatAmount = String(quote.fiat_amount);
       const sourceUnits = kind === 'buy' ? null : units;
       const created = await client.query(
@@ -2744,6 +2748,7 @@ app.get(
     const { limit, offset } = getPagination(req);
     const r = await query(
       `SELECT o.id,o.user_id,o.kind,o.country,o.status,o.mode,o.fiat_amount,o.fiat_currency,o.crypto_asset,o.crypto_network,o.crypto_amount,o.source_crypto_amount,o.receive_address,o.deposit_address,o.created_at,
+        q.fee AS fee_fiat,q.network_fee_units,q.network_fee_asset,
         u.phone AS customer_phone,u.email AS customer_email,
         oe.details->>'payoutPhone' AS payout_phone,oe.details->>'payoutName' AS payout_name,
         (SELECT b.tx_hash FROM blockchain_events b WHERE b.order_id=o.id ORDER BY b.created_at DESC LIMIT 1) AS tx_hash,
@@ -2754,7 +2759,7 @@ app.get(
         EXISTS(SELECT 1 FROM order_proofs p WHERE p.order_id=o.id AND p.proof_type='FIAT_SETTLED') AS fiat_settled,
         EXISTS(SELECT 1 FROM order_proofs p WHERE p.order_id=o.id AND p.proof_type='CRYPTO_DELIVERED') AS crypto_delivered,
         EXISTS(SELECT 1 FROM reconciliation_order_links l JOIN reconciliations r ON r.id=l.reconciliation_id WHERE l.order_id=o.id AND r.status='MATCHED') AS has_matched_reconciliation
-       FROM orders o LEFT JOIN users u ON u.id=o.user_id
+       FROM orders o LEFT JOIN quotes q ON q.id=o.quote_id LEFT JOIN users u ON u.id=o.user_id
        LEFT JOIN LATERAL (SELECT details FROM order_events WHERE order_id=o.id AND event_type='ORDER_CREATED' ORDER BY created_at LIMIT 1) oe ON true
        WHERE ($1='' OR o.status=$1) ORDER BY o.created_at DESC LIMIT $2 OFFSET $3`,
       [status, limit, offset]

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Image, Platform, Pressable, Text, TextInput, View } from 'react-native';
+import { ActivityIndicator, Image, Modal, Platform, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
 import * as ImagePicker from 'expo-image-picker';
 import { C, styles as s } from './styles';
 
@@ -26,6 +26,9 @@ export function KycPanel({
 }) {
   const [legalName, setLegalName] = useState(initialLegalName || '');
   const [dateOfBirth, setDateOfBirth] = useState('');
+  const [calendarVisible, setCalendarVisible] = useState(false);
+  const [yearPickerVisible, setYearPickerVisible] = useState(false);
+  const [visibleMonth, setVisibleMonth] = useState(() => new Date(new Date().getFullYear(), new Date().getMonth(), 1));
   const [documentType, setDocumentType] = useState<'NATIONAL_ID' | 'PASSPORT' | 'DRIVER_LICENSE'>('NATIONAL_ID');
   const [consent, setConsent] = useState(false);
   const [selected, setSelected] = useState<Partial<Record<DocumentKind, SelectedDocument>>>({});
@@ -34,6 +37,12 @@ export function KycPanel({
   const [notice, setNotice] = useState('');
   const [webCameraKind, setWebCameraKind] = useState<DocumentKind | null>(null);
   const cameraHostRef = useRef<View>(null);
+  const currentYear = new Date().getFullYear();
+  const monthStart = new Date(visibleMonth.getFullYear(), visibleMonth.getMonth(), 1);
+  const monthDays = new Date(visibleMonth.getFullYear(), visibleMonth.getMonth() + 1, 0).getDate();
+  const firstWeekday = (monthStart.getDay() + 6) % 7;
+  const selectedDate = dateOfBirth ? new Date(`${dateOfBirth}T00:00:00`) : null;
+  const monthLabel = visibleMonth.toLocaleDateString('fr-FR', { month: 'long', year: 'numeric' });
 
   useEffect(() => {
     setLegalName(current => current || initialLegalName || '');
@@ -204,7 +213,49 @@ export function KycPanel({
       </Text>
       <TextInput value={legalName} onChangeText={setLegalName} autoCapitalize="words" placeholder="Nom et prénoms inscrits sur la pièce" placeholderTextColor={C.mutedLight} accessibilityLabel="Nom légal figurant sur la pièce d’identité" style={s.addressInput} />
       <Text style={s.selectorLabel}>Date de naissance</Text>
-      <TextInput value={dateOfBirth} onChangeText={setDateOfBirth} placeholder="AAAA-MM-JJ" placeholderTextColor={C.mutedLight} style={s.addressInput} />
+      <Pressable onPress={() => { setCalendarVisible(true); setYearPickerVisible(false); }} accessibilityRole="button" accessibilityLabel="Choisir la date de naissance dans le calendrier" style={[s.addressInput, { justifyContent: 'center' }]}>
+        <Text style={{ color: dateOfBirth ? C.ink : C.mutedLight, fontSize: 14 }}>{dateOfBirth ? new Date(`${dateOfBirth}T00:00:00`).toLocaleDateString('fr-FR') : 'Choisir une date'}</Text>
+      </Pressable>
+      <Modal visible={calendarVisible} transparent animationType="fade" onRequestClose={() => setCalendarVisible(false)}>
+        <Pressable onPress={() => setCalendarVisible(false)} style={{ flex: 1, backgroundColor: '#0008', justifyContent: 'center', padding: 20 }}>
+          <Pressable onPress={event => event.stopPropagation()} style={{ backgroundColor: '#FFFFFF', borderRadius: 18, padding: 18, maxWidth: 420, width: '100%', alignSelf: 'center' }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14 }}>
+              <Pressable onPress={() => setYearPickerVisible(value => !value)} style={{ paddingVertical: 8, paddingHorizontal: 4 }}>
+                <Text style={{ fontSize: 17, fontWeight: '900', color: C.ink, textTransform: 'capitalize' }}>{monthLabel}⌄</Text>
+              </Pressable>
+              {!yearPickerVisible && <View style={{ flexDirection: 'row', gap: 8 }}>
+                <Pressable accessibilityLabel="Mois précédent" onPress={() => setVisibleMonth(date => new Date(date.getFullYear(), date.getMonth() - 1, 1))} style={{ padding: 9, backgroundColor: C.pale, borderRadius: 9 }}><Text style={{ color: C.green, fontWeight: '900' }}>‹</Text></Pressable>
+                <Pressable accessibilityLabel="Mois suivant" disabled={visibleMonth.getFullYear() === currentYear && visibleMonth.getMonth() >= new Date().getMonth()} onPress={() => setVisibleMonth(date => new Date(date.getFullYear(), date.getMonth() + 1, 1))} style={{ padding: 9, backgroundColor: C.pale, borderRadius: 9, opacity: visibleMonth.getFullYear() === currentYear && visibleMonth.getMonth() >= new Date().getMonth() ? 0.4 : 1 }}><Text style={{ color: C.green, fontWeight: '900' }}>›</Text></Pressable>
+              </View>}
+            </View>
+            {yearPickerVisible ? (
+              <ScrollView style={{ maxHeight: 300 }} contentContainerStyle={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                {Array.from({ length: currentYear - 1899 }, (_, index) => currentYear - index).map(year => (
+                  <Pressable key={year} onPress={() => { setVisibleMonth(date => new Date(year, date.getMonth(), 1)); setYearPickerVisible(false); }} style={{ width: '22%', paddingVertical: 10, alignItems: 'center', borderRadius: 9, backgroundColor: year === visibleMonth.getFullYear() ? C.green : C.pale }}>
+                    <Text style={{ color: year === visibleMonth.getFullYear() ? '#FFFFFF' : C.ink, fontWeight: '800' }}>{year}</Text>
+                  </Pressable>
+                ))}
+              </ScrollView>
+            ) : (
+              <>
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap' }}>
+                  {['L', 'M', 'M', 'J', 'V', 'S', 'D'].map((day, index) => <Text key={`${day}${index}`} style={{ width: '14.285%', textAlign: 'center', color: C.muted, fontSize: 12, fontWeight: '800', paddingVertical: 8 }}>{day}</Text>)}
+                  {Array.from({ length: firstWeekday }, (_, index) => <View key={`empty-${index}`} style={{ width: '14.285%', height: 42 }} />)}
+                  {Array.from({ length: monthDays }, (_, index) => {
+                    const day = index + 1;
+                    const isSelected = selectedDate?.getFullYear() === visibleMonth.getFullYear() && selectedDate.getMonth() === visibleMonth.getMonth() && selectedDate.getDate() === day;
+                    const isFuture = new Date(visibleMonth.getFullYear(), visibleMonth.getMonth(), day) > new Date(currentYear, new Date().getMonth(), new Date().getDate());
+                    return <Pressable key={day} disabled={isFuture} onPress={() => { setDateOfBirth(`${visibleMonth.getFullYear()}-${String(visibleMonth.getMonth() + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`); setCalendarVisible(false); }} style={{ width: '14.285%', height: 42, alignItems: 'center', justifyContent: 'center' }}>
+                      <Text style={{ color: isSelected ? '#FFFFFF' : isFuture ? C.mutedLight : C.ink, backgroundColor: isSelected ? C.green : 'transparent', overflow: 'hidden', borderRadius: 20, minWidth: 34, textAlign: 'center', paddingVertical: 8, fontWeight: isSelected ? '900' : '600' }}>{day}</Text>
+                    </Pressable>;
+                  })}
+                </View>
+                <Pressable onPress={() => setCalendarVisible(false)} style={{ alignSelf: 'flex-end', padding: 10, marginTop: 8 }}><Text style={{ color: C.green, fontWeight: '900' }}>Fermer</Text></Pressable>
+              </>
+            )}
+          </Pressable>
+        </Pressable>
+      </Modal>
 
       <Text style={s.selectorLabel}>Type de pièce</Text>
       <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 7, marginTop: 2 }}>

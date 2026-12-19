@@ -561,7 +561,10 @@ export default function AdminPage() {
                 >
                   {row.kind === 'buy' && (
                     <View style={{ backgroundColor: '#F8FAF9', borderWidth: 1, borderColor: '#E2EAE6', borderRadius: 12, padding: 12, marginTop: 8 }}>
-                      <Text style={{ color: C.ink, fontSize: 13, fontWeight: '900' }}>{formatFiat(Number(row.fiat_amount || 0))} XOF · {String(row.crypto_asset || '')} {formatCryptoUnits(row.crypto_amount, row.crypto_asset, row.crypto_network)}</Text>
+                      <Text style={{ color: C.muted, fontSize: 10, fontWeight: '900', marginTop: 8 }}>MONTANT NET DE CRYPTO À ENVOYER AU CLIENT</Text>
+                      <Text style={{ color: C.greenDark, fontSize: 20, fontWeight: '900', marginTop: 3 }}>{formatCryptoUnits(row.crypto_amount, row.crypto_asset, row.crypto_network)} {String(row.crypto_asset || '')}</Text>
+                      <Text style={{ color: C.muted, fontSize: 11, marginTop: 6 }}>Paiement reçu : {formatFiat(Number(row.fiat_amount || 0))} XOF · Frais Mobile Money : {formatFiat(Number(row.fee_fiat || 0))} XOF</Text>
+                      {!!row.network_fee_units && String(row.network_fee_units) !== '0' && <Text style={{ color: C.muted, fontSize: 11, marginTop: 3 }}>Frais réseau prélevés : {formatCryptoUnits(row.network_fee_units, row.network_fee_asset || row.crypto_asset, row.crypto_network)} {String(row.network_fee_asset || row.crypto_asset || '')}</Text>}
                       <Text style={{ color: C.muted, fontSize: 11, marginTop: 5 }}>Réseau {String(row.crypto_network || '—')} · Client {String(row.customer_email || row.customer_phone || '—')}</Text>
                       <Text selectable style={{ color: C.greenDark, fontSize: 11, marginTop: 6 }}>Adresse de réception : {String(row.receive_address || 'absente')}</Text>
                       <Text style={{ color: C.muted, fontSize: 11, marginTop: 6 }}>Paiement : {row.fiat_settled ? 'vérifié' : row.payment_proof_submitted ? 'capture soumise · à vérifier' : 'capture manquante'} · Crypto : {row.crypto_delivered ? 'envoi consigné' : 'non envoyée'}</Text>

@@ -320,6 +320,7 @@ export default function Home() {
         : 'Indiquez un montant crypto valide supérieur à 0.';
     }
     if (kind === 'buy') {
+      if (amountNumber > 1_000_000) return 'Le plafond d’achat est de 1 000 000 XOF.';
       if (!receiveAddress.trim()) {
         return `Saisissez votre adresse de réception ${selectedAsset.symbol} (${selectedAsset.network}).`;
       }
@@ -328,6 +329,7 @@ export default function Home() {
       }
     }
     if (kind === 'sell') {
+      if ((liveQuote.estimatedFiat || 0) > 1_000_000) return 'Le montant net de vente dépasse le plafond de 1 000 000 XOF.';
       const cleanPhone = payoutPhone.replace(/\s+/g, '');
       if (cleanPhone.length < 8) {
         return 'Renseignez un numéro Mobile Money valide (+228...).';
