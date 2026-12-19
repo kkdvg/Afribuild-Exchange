@@ -697,6 +697,7 @@ app.post('/auth/confirm', express.urlencoded({ extended: false, limit: '4kb' }),
         `UPDATE users SET
            email=CASE WHEN lower(pending_email)=lower($2) THEN pending_email ELSE email END,
            email_verified_at=now(),
+           status=CASE WHEN status='PENDING_VERIFICATION' THEN 'ACTIVE' ELSE status END,
            pending_email=CASE WHEN lower(pending_email)=lower($2) THEN NULL ELSE pending_email END,
            updated_at=now()
          WHERE ($1::uuid IS NOT NULL AND id=$1::uuid AND (lower(email)=lower($2) OR lower(pending_email)=lower($2)))
@@ -708,6 +709,7 @@ app.post('/auth/confirm', express.urlencoded({ extended: false, limit: '4kb' }),
       if (account && (account.email?.toLowerCase() === verifiedEmail || account.pendingEmail?.toLowerCase() === verifiedEmail)) {
         account.email = verifiedEmail;
         account.emailVerifiedAt = Date.now();
+        if (account.status === 'PENDING_VERIFICATION') account.status = 'ACTIVE';
         account.pendingEmail = undefined;
       }
     }
@@ -891,6 +893,7 @@ app.post(
       return sendError(res, 400, 'Indiquez une adresse e-mail valide ou un téléphone au format international (+...)');
     }
     if (!['login', 'register', 'recovery'].includes(purpose)) return sendError(res, 400, 'Motif invalide');
+    if (purpose === 'register') return sendError(res, 400, 'Créez votre compte avec le formulaire d’inscription et confirmez votre adresse e-mail.');
 
     if (pool) {
       const ipHash = hashIp(req.ip);
@@ -900,15 +903,16 @@ app.post(
         [destinationHash, ipHash]
       );
       if (Number(rate.rows[0].count) >= 8) return sendError(res, 429, 'Trop de tentatives. Réessayez plus tard.');
-      const lookup = await query<{ id: string; status: string }>(
-        `SELECT id,status FROM users WHERE ${email ? 'email' : 'phone'}=$1`,
+      const lookup = await query<{ id: string; status: string; email: string | null; email_verified_at: Date | null }>(
+        `SELECT id,status,email,email_verified_at FROM users WHERE ${email ? 'email' : 'phone'}=$1`,
         [destination]
       );
-      if (purpose === 'register' && lookup.rowCount && lookup.rows[0].status === 'ACTIVE') {
-        return sendError(res, 409, 'Ce compte existe déjà');
-      }
       if (purpose === 'login' && !lookup.rowCount) return sendError(res, 404, 'Compte introuvable');
-      if (purpose !== 'register' && lookup.rowCount && lookup.rows[0].status !== 'ACTIVE' && lookup.rows[0].status !== 'PENDING_VERIFICATION') {
+      if (purpose === 'recovery' && !lookup.rowCount) return sendError(res, 404, 'Compte introuvable');
+      if (purpose === 'login' && lookup.rowCount && lookup.rows[0].email && !lookup.rows[0].email_verified_at) {
+        return sendError(res, 403, 'Confirmez votre adresse e-mail avant de vous connecter.');
+      }
+      if (lookup.rowCount && lookup.rows[0].status !== 'ACTIVE' && lookup.rows[0].status !== 'PENDING_VERIFICATION') {
         return sendError(res, 403, 'Ce compte est suspendu ou fermé');
       }
       await query('INSERT INTO login_attempts(id,destination_hash,ip_hash) VALUES($1,$2,$3)', [
@@ -918,8 +922,11 @@ app.post(
       ]);
     } else {
       const existing = memoryUsers.get(destination);
-      if (purpose === 'register' && existing?.status === 'ACTIVE') return sendError(res, 409, 'Ce compte existe déjà');
       if (purpose === 'login' && !existing) return sendError(res, 404, 'Compte introuvable');
+      if (purpose === 'recovery' && !existing) return sendError(res, 404, 'Compte introuvable');
+      if (purpose === 'login' && existing?.email && !existing.emailVerifiedAt) {
+        return sendError(res, 403, 'Confirmez votre adresse e-mail avant de vous connecter.');
+      }
     }
 
     try {
@@ -985,7 +992,6 @@ app.post(
 
     let userId: string;
     let user: User;
-    let tokens: Awaited<ReturnType<typeof issueSessionTokens>>;
     if (pool) {
       try {
         const result = await transaction(async client => {
@@ -1013,21 +1019,19 @@ app.post(
           const id = existing.rowCount ? existing.rows[0].id : randomUUID();
           if (existing.rowCount) {
             await client.query(
-              "UPDATE users SET email=$2, country=$3, display_name=$4, password_hash=$5, status='ACTIVE', phone_verified_at=NULL, telegram_user_id=COALESCE(telegram_user_id,$6), updated_at=now() WHERE id=$1",
+              "UPDATE users SET email=$2, email_verified_at=NULL, country=$3, display_name=$4, password_hash=$5, status='PENDING_VERIFICATION', phone_verified_at=NULL, telegram_user_id=COALESCE(telegram_user_id,$6), updated_at=now() WHERE id=$1",
               [id, email, country, displayName, passwordHash, telegramUser?.id || null]
             );
           } else {
             await client.query(
-              "INSERT INTO users(id, phone, email, country, display_name, password_hash, status, phone_verified_at, telegram_user_id) VALUES($1, $2, $3, $4, $5, $6, 'ACTIVE', NULL, $7)",
+              "INSERT INTO users(id, phone, email, country, display_name, password_hash, status, phone_verified_at, telegram_user_id) VALUES($1, $2, $3, $4, $5, $6, 'PENDING_VERIFICATION', NULL, $7)",
               [id, phone, email, country, displayName, passwordHash, telegramUser?.id || null]
             );
           }
-          const sessionTokens = await issueSessionTokens(id, req.ip, false, client);
-          return { id, sessionTokens };
+          return { id };
         });
         userId = result.id;
-        tokens = result.sessionTokens;
-        user = { id: userId, phone, email, displayName, country, status: 'ACTIVE' };
+        user = { id: userId, phone, email, displayName, country, status: 'PENDING_VERIFICATION' };
       } catch (err: any) {
         if (err?.statusCode) return sendError(res, err.statusCode, err.message);
         if (err?.code === '23505') {
@@ -1052,7 +1056,7 @@ app.post(
         email,
         displayName,
         country,
-        status: 'ACTIVE',
+        status: 'PENDING_VERIFICATION',
         passwordHash,
       };
       if (telegramUser) {
@@ -1063,16 +1067,14 @@ app.post(
       }
       memoryUsers.set(phone, user);
       memoryUsers.set(userId, user);
-      tokens = await issueSessionTokens(userId, req.ip, false);
     }
 
     const emailVerificationSent = await sendSupabaseSignupConfirmation(email, displayName, userId);
+    if (!emailVerificationSent) return sendError(res, 503, 'Le compte est créé mais le courriel de confirmation n’a pas pu être envoyé. Réessayez dans quelques instants.');
     res.status(201).json({
-      ...tokens,
-      tokenType: 'Bearer',
+      verificationRequired: true,
+      emailVerificationSent: true,
       user: { id: user.id, phone: user.phone, email: user.email, displayName: user.displayName, country: user.country, status: user.status },
-      phoneVerified: false,
-      emailVerificationSent,
     });
   })
 );
@@ -1117,11 +1119,21 @@ app.post(
         return sendError(res, 400, 'Code invalide ou expiré');
       }
 
+      if (ch.purpose === 'register') {
+        return sendError(res, 403, 'La création de compte se termine par la confirmation du lien envoyé par e-mail.');
+      }
+
       const isEmail = destination.includes('@');
-      const priorAccount = await query<{ mfa_enabled: boolean; mfa_secret_ciphertext: string | null }>(
-        `SELECT mfa_enabled,mfa_secret_ciphertext FROM users WHERE ${isEmail ? 'email' : 'phone'}=$1`,
+      const priorAccount = await query<{ mfa_enabled: boolean; mfa_secret_ciphertext: string | null; email: string | null; email_verified_at: Date | null; status: string }>(
+        `SELECT mfa_enabled,mfa_secret_ciphertext,email,email_verified_at,status FROM users WHERE ${isEmail ? 'email' : 'phone'}=$1`,
         [destination]
       );
+      if (priorAccount.rowCount && priorAccount.rows[0].email && !priorAccount.rows[0].email_verified_at) {
+        return sendError(res, 403, 'Confirmez votre adresse e-mail avant de vous connecter.');
+      }
+      if (priorAccount.rowCount && priorAccount.rows[0].status === 'PENDING_VERIFICATION') {
+        return sendError(res, 403, 'Compte en attente de confirmation par e-mail.');
+      }
       if (priorAccount.rows[0]?.mfa_enabled) {
         try {
           mfaVerified =
@@ -1189,6 +1201,13 @@ app.post(
         return sendError(res, 400, 'Code invalide ou expiré');
       }
       const existing = memoryUsers.get(destination);
+      if (ch.purpose === 'register') {
+        return sendError(res, 403, 'La création de compte se termine par la confirmation du lien envoyé par e-mail.');
+      }
+      if (existing?.email && !existing.emailVerifiedAt) {
+        return sendError(res, 403, 'Confirmez votre adresse e-mail avant de vous connecter.');
+      }
+      if (existing?.status === 'PENDING_VERIFICATION') return sendError(res, 403, 'Compte en attente de confirmation par e-mail.');
       if (existing?.mfaEnabled) {
         try {
           mfaVerified =
@@ -1281,12 +1300,8 @@ app.post(
       }
 
       const u = r.rows[0];
-      if (u.status === 'PENDING_VERIFICATION' && u.phone && u.password_hash) {
-        await query("UPDATE users SET status='ACTIVE',updated_at=now() WHERE id=$1", [u.id]);
-        u.status = 'ACTIVE';
-      }
       if (u.status === 'PENDING_VERIFICATION') {
-        return sendError(res, 403, 'Compte non vérifié. Validez votre code OTP reçu lors de l’inscription.', {
+        return sendError(res, 403, 'Adresse e-mail non vérifiée. Ouvrez le lien de confirmation reçu par e-mail avant de vous connecter.', {
           verificationRequired: true,
           destination: u.phone || u.email,
         });
@@ -1334,11 +1349,8 @@ app.post(
       if (!memoryAccount || !memoryAccount.passwordHash || !verifyPassword(password, memoryAccount.passwordHash)) {
         return sendError(res, 401, 'Identifiants incorrects');
       }
-      if (memoryAccount.status === 'PENDING_VERIFICATION' && memoryAccount.phone && memoryAccount.passwordHash) {
-        memoryAccount.status = 'ACTIVE';
-      }
       if (memoryAccount.status === 'PENDING_VERIFICATION') {
-        return sendError(res, 403, 'Compte non vérifié. Validez votre code OTP.', {
+        return sendError(res, 403, 'Adresse e-mail non vérifiée. Ouvrez le lien de confirmation reçu par e-mail avant de vous connecter.', {
           verificationRequired: true,
           destination: memoryAccount.phone || memoryAccount.email,
         });

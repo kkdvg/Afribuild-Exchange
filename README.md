@@ -33,7 +33,7 @@ Interfaces partagées : **Site Web (Netlify)**, **Telegram Mini App (Vercel)** e
    - `MFA_ENCRYPTION_KEY` (64 caractères hexadécimaux = 32 octets)
    - `KYC_DOCUMENT_ENCRYPTION_KEY` (64 caractères hexadécimaux = clé dédiée aux justificatifs d’identité)
    - `BACKOFFICE_USERNAME` et `BACKOFFICE_PASSWORD` (identifiants de la page d’administration)
-   - `OTP_PROVIDER_URL` et `OTP_PROVIDER_TOKEN` (obligatoires en production pour envoyer les codes OTP d’inscription/connexion)
+   - `OTP_PROVIDER_URL` et `OTP_PROVIDER_TOKEN` (obligatoires en production pour envoyer les codes OTP de connexion)
    - `TELEGRAM_BOT_TOKEN` (pour la Mini App Telegram)
    - `SUPABASE_URL` et `SUPABASE_ANON_KEY` (pour valider les liens de confirmation e-mail sur l’API Render)
    - `REAL_OPERATIONS_ENABLED=false` (laisser `false` tant que les partenaires liquidité/Mobile Money ne sont pas branchés)
@@ -65,7 +65,7 @@ Interfaces partagées : **Site Web (Netlify)**, **Telegram Mini App (Vercel)** e
 
 ---
 
-À l’inscription, l’API demande à Supabase Auth d’envoyer le lien de confirmation. L’envoi reste non bloquant : le compte Afribuild est immédiatement actif. Pour que l’e-mail parte, activez la confirmation d’e-mail du fournisseur **Email** dans Supabase, configurez un SMTP de production et autorisez `https://afribuild-exchange.onrender.com/auth/confirm` dans les URL de redirection. Définissez aussi `SUPABASE_EMAIL_REDIRECT_URL` sur cette adresse dans Render.
+À l’inscription, l’API demande à Supabase Auth d’envoyer un lien de confirmation. Le compte reste en attente et aucune session n’est délivrée avant la confirmation de l’adresse. Le clic sur le lien active le compte Afribuild. Pour que l’e-mail parte, activez la confirmation d’e-mail du fournisseur **Email** dans Supabase, configurez un SMTP de production et autorisez `https://afribuild-exchange.onrender.com/auth/confirm` dans les URL de redirection. Définissez aussi `SUPABASE_EMAIL_REDIRECT_URL` sur cette adresse dans Render.
 
 ## 3. Commandes locales & Tests
 

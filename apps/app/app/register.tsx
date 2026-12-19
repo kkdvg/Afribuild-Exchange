@@ -41,6 +41,7 @@ export default function RegisterScreen() {
   const [fullPhone, setFullPhone] = useState('');
   const [otpCode, setOtpCode] = useState('');
   const [busy, setBusy] = useState(false);
+  const [registrationComplete, setRegistrationComplete] = useState(false);
   const [error, setError] = useState('');
   const [info, setInfo] = useState('');
 
@@ -92,10 +93,12 @@ export default function RegisterScreen() {
 
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Erreur lors de la création du compte');
-
-      if (!data.accessToken) throw new Error('Le serveur doit etre mis a jour pour activer les comptes sans code SMS.');
-      await saveSessionTokens(data.accessToken, data.refreshToken || null);
-      router.replace('/');
+      if (!data.verificationRequired || !data.emailVerificationSent) {
+        throw new Error('Le serveur n’a pas confirmé l’envoi du courriel de vérification. Réessayez.');
+      }
+      setRegistrationComplete(true);
+      setPassword('');
+      setConfirmPassword('');
     } catch (e) {
       setError(
         e instanceof TypeError && /fetch/i.test(e.message)
@@ -192,7 +195,25 @@ export default function RegisterScreen() {
             </View>
 
             <View style={[s.tradeCard, { padding: 22, borderRadius: 20 }]}>
-              {otpStep ? (
+              {registrationComplete ? (
+                <View style={{ alignItems: 'center', paddingVertical: 16 }}>
+                  <View style={{ width: 58, height: 58, borderRadius: 29, backgroundColor: '#EAF7EF', alignItems: 'center', justifyContent: 'center', marginBottom: 14 }}>
+                    <Ionicons name="mail-unread-outline" size={28} color={C.green} />
+                  </View>
+                  <Text style={{ color: C.ink, fontSize: 20, lineHeight: 27, fontWeight: '900', textAlign: 'center' }}>Compte créé avec succès</Text>
+                  <Text style={{ color: C.muted, fontSize: 13, lineHeight: 20, textAlign: 'center', marginTop: 10 }}>
+                    Un e-mail de confirmation a été envoyé à <Text style={{ color: C.ink, fontWeight: '800' }}>{email.trim()}</Text>. Veuillez vérifier votre boîte de réception et confirmer votre adresse pour pouvoir vous connecter.
+                  </Text>
+                  <Pressable
+                    onPress={() => router.replace('/login')}
+                    accessibilityRole="button"
+                    style={[s.primaryButton, { alignSelf: 'stretch', minHeight: 48, marginTop: 20 }]}
+                  >
+                    <Text style={s.primaryButtonText}>Aller à la connexion</Text>
+                    <Ionicons name="arrow-forward" size={18} color={C.limeDark} />
+                  </Pressable>
+                </View>
+              ) : otpStep ? (
                 <>
                   <View style={{ marginBottom: 14 }}>
                     <Text style={s.selectorLabel}>Code OTP à 6 chiffres</Text>
