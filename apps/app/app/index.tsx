@@ -166,11 +166,7 @@ export default function Home() {
   const [kycStatus, setKycStatus] = useState('NOT_SUBMITTED');
   const [kycCase, setKycCase] = useState<KycCase | null>(null);
   const [accountEmail, setAccountEmail] = useState('');
-  const [pendingEmail, setPendingEmail] = useState('');
-  const [emailInput, setEmailInput] = useState('');
   const [emailVerified, setEmailVerified] = useState(false);
-  const [emailBusy, setEmailBusy] = useState(false);
-  const [emailNotice, setEmailNotice] = useState('');
   const [mfaEnabled, setMfaEnabled] = useState(false);
   const [mfaSecret, setMfaSecret] = useState('');
   const [mfaCode, setMfaCode] = useState('');
@@ -257,45 +253,6 @@ export default function Home() {
     },
     [token]
   );
-
-  async function requestEmailVerification() {
-    setEmailBusy(true);
-    setEmailNotice('');
-    try {
-      const response = await authFetch('/v1/me/email/request', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: emailInput.trim() }),
-      });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || 'Envoi du lien impossible');
-      setPendingEmail(data.email);
-      setEmailNotice(`Lien de confirmation envoyé à ${data.email}. Ouvrez-le, puis actualisez le statut ici.`);
-    } catch (e) {
-      setEmailNotice(e instanceof Error ? e.message : 'Envoi du lien impossible');
-    } finally {
-      setEmailBusy(false);
-    }
-  }
-
-  async function refreshAccountEmailStatus() {
-    setEmailBusy(true);
-    setEmailNotice('');
-    try {
-      const response = await authFetch('/v1/me');
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || 'Actualisation impossible');
-      setAccountEmail(data.user?.email || '');
-      setEmailInput(data.pendingEmail || data.user?.email || '');
-      setPendingEmail(data.pendingEmail || '');
-      setEmailVerified(!!data.emailVerified);
-      setEmailNotice(data.emailVerified ? 'Adresse e-mail confirmée par Supabase.' : 'La confirmation n’apparaît pas encore. Ouvrez le lien reçu, puis réessayez.');
-    } catch (e) {
-      setEmailNotice(e instanceof Error ? e.message : 'Actualisation impossible');
-    } finally {
-      setEmailBusy(false);
-    }
-  }
 
   const amountNumber = useMemo(
     () => Math.max(0, Number(amountFiat.replace(/\s+/g, '').replace(',', '.')) || 0),
@@ -448,8 +405,6 @@ export default function Home() {
       setUserDisplayName(null);
       setMfaEnabled(false);
       setAccountEmail('');
-      setEmailInput('');
-      setPendingEmail('');
       setEmailVerified(false);
       return;
     }
@@ -462,8 +417,6 @@ export default function Home() {
         setIsInternal(!!d.isInternal);
         setUserDisplayName(d.user?.display_name || d.user?.phone || d.user?.email || null);
         setAccountEmail(d.user?.email || '');
-        setEmailInput(d.pendingEmail || d.user?.email || '');
-        setPendingEmail(d.pendingEmail || '');
         setEmailVerified(!!d.emailVerified);
       })
       .catch(() => {});
@@ -1353,7 +1306,7 @@ export default function Home() {
                   <View style={s.settingsProfileInfo}>
                     <Text style={s.settingsProfileName}>{userDisplayName || (token ? 'Compte Afribuild' : 'Visiteur')}</Text>
                     <Text style={s.settingsProfileSub}>
-                      {token ? 'Session active' : 'Connectez-vous pour passer des ordres'}
+                      {token ? (accountEmail ? `${emailVerified ? 'E-mail vérifié' : 'E-mail'} · ${accountEmail}` : 'Session active') : 'Connectez-vous pour passer des ordres'}
                     </Text>
                   </View>
                   {token ? (
@@ -1388,46 +1341,6 @@ export default function Home() {
                     </View>
                   )}
                 </View>
-
-                {token && (
-                  <View style={s.settingsSection}>
-                    <Text style={s.settingsSectionTitle}>Adresse e-mail</Text>
-                    <View style={s.settingsCard}>
-                      <Text style={s.settingsRowDesc}>
-                        Ajoutez ou modifiez votre adresse e-mail. Supabase enverra un lien de confirmation ; aucun code n’est à saisir.
-                      </Text>
-                      <TextInput
-                        value={emailInput}
-                        onChangeText={setEmailInput}
-                        keyboardType="email-address"
-                        autoCapitalize="none"
-                        autoComplete="email"
-                        placeholder="nom@exemple.com"
-                        placeholderTextColor={C.mutedLight}
-                        accessibilityLabel="Adresse e-mail du compte"
-                        style={[s.addressInput, { marginTop: 12 }]}
-                      />
-                      {!!accountEmail && (
-                        <Text style={{ color: emailVerified ? C.green : C.gold, fontSize: 12, fontWeight: '800', marginTop: 7 }}>
-                          {emailVerified ? 'Adresse actuelle vérifiée' : 'Adresse actuelle non vérifiée'} : {accountEmail}
-                        </Text>
-                      )}
-                      <Pressable
-                        disabled={emailBusy || !emailInput.trim() || (emailVerified && emailInput.trim().toLowerCase() === accountEmail.toLowerCase())}
-                        onPress={() => void requestEmailVerification()}
-                        style={[s.primaryButton, { alignSelf: 'flex-start', marginTop: 10, opacity: emailBusy || !emailInput.trim() ? 0.55 : 1 }]}
-                      >
-                        {emailBusy ? <ActivityIndicator size="small" color={C.limeDark} /> : <Text style={s.primaryButtonText}>Envoyer le lien de confirmation</Text>}
-                      </Pressable>
-                      {!!pendingEmail && (
-                        <Pressable onPress={() => void refreshAccountEmailStatus()} disabled={emailBusy} style={[s.secondaryButton, { alignSelf: 'flex-start', marginTop: 10, opacity: emailBusy ? 0.55 : 1 }]}>
-                          <Text style={s.secondaryButtonText}>J’ai confirmé mon adresse</Text>
-                        </Pressable>
-                      )}
-                      {!!emailNotice && <Text style={{ fontSize: 12, lineHeight: 17, color: emailNotice.includes('impossible') || emailNotice.includes('invalide') ? C.danger : C.green, marginTop: 8 }}>{emailNotice}</Text>}
-                    </View>
-                  </View>
-                )}
 
                 {/* Security Group */}
                 <View style={s.settingsSection}>
