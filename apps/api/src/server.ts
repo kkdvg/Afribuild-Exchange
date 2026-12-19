@@ -616,9 +616,24 @@ async function sendSupabaseSignupConfirmation(email: string, displayName: string
       console.warn({ event: 'supabase_signup_confirmation_failed', status: response.status });
       return false;
     }
-    const result = await response.json() as { session?: unknown; user?: { email?: string; email_confirmed_at?: string | null; confirmed_at?: string | null } };
-    const returnedEmail = result.user?.email?.toLowerCase();
-    const pendingConfirmation = !result.session && returnedEmail === email && !result.user?.email_confirmed_at && !result.user?.confirmed_at;
+    // The raw Supabase Auth REST endpoint returns the user fields at the top
+    // level (including confirmation_sent_at); SDK wrappers instead return
+    // { user, session }. Accept both response shapes.
+    const result = await response.json() as {
+      id?: string;
+      email?: string;
+      email_confirmed_at?: string | null;
+      confirmed_at?: string | null;
+      confirmation_sent_at?: string | null;
+      access_token?: string;
+      session?: unknown;
+      user?: { email?: string; email_confirmed_at?: string | null; confirmed_at?: string | null; confirmation_sent_at?: string | null };
+    };
+    const authUser = result.user || result;
+    const returnedEmail = authUser.email?.trim().toLowerCase();
+    const confirmationWasSent = !!authUser.confirmation_sent_at;
+    const hasSession = !!result.session || !!result.access_token;
+    const pendingConfirmation = !hasSession && returnedEmail === email && !authUser.email_confirmed_at && !authUser.confirmed_at && confirmationWasSent;
     if (!pendingConfirmation) console.warn({ event: 'supabase_signup_confirmation_not_pending' });
     return pendingConfirmation;
   } catch {
