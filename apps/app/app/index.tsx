@@ -456,6 +456,17 @@ export default function Home() {
     };
   }, [token, authFetch]);
 
+  // Capture ?ref= query parameter if opened from a referral link
+  useEffect(() => {
+    if (Platform.OS !== 'web' || typeof window === 'undefined') return;
+    try {
+      const refCode = new URLSearchParams(window.location.search).get('ref')?.trim().toUpperCase();
+      if (refCode) {
+        window.sessionStorage?.setItem('afribuild_ref', refCode);
+      }
+    } catch {}
+  }, []);
+
   // Load orders when viewing Activity
   useEffect(() => {
     if (tab !== 'activity' || !token) return;
@@ -1587,6 +1598,33 @@ export default function Home() {
                         </View>
                       </Pressable>
                     )}
+                  </View>
+                </View>
+
+                {/* Parrainage AFEX */}
+                <View style={s.settingsSection}>
+                  <Text style={s.settingsSectionTitle}>Parrainage</Text>
+                  <View style={s.settingsCard}>
+                    <Pressable
+                      onPress={() => router.push('/referrals')}
+                      accessibilityRole="button"
+                      accessibilityLabel={t.inviteFriendsTitle}
+                      style={[s.settingsRow, s.settingsRowLast]}
+                    >
+                      <View style={[s.settingsIconBox, { backgroundColor: C.goldLight }]}>
+                        <Ionicons name="gift-outline" size={18} color={C.gold} />
+                      </View>
+                      <View style={s.settingsRowContent}>
+                        <Text style={s.settingsRowTitle}>{t.inviteFriendsTitle}</Text>
+                        <Text style={s.settingsRowDesc}>{t.inviteFriendsDesc}</Text>
+                      </View>
+                      <View style={s.settingsRowRight}>
+                        <View style={[s.settingsTagPill, { backgroundColor: C.goldLight }]}>
+                          <Text style={[s.settingsTagText, { color: C.gold }]}>{t.referralBadge}</Text>
+                        </View>
+                        <Ionicons name="chevron-forward" size={16} color={C.mutedLight} />
+                      </View>
+                    </Pressable>
                   </View>
                 </View>
 

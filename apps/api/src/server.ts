@@ -26,6 +26,7 @@ import {
   type OrderKind,
 } from '@skalet/core';
 import { pool, query, transaction } from './db';
+import type { PoolClient } from 'pg';
 
 declare global {
   namespace Express {
@@ -159,6 +160,23 @@ type MemorySession = {
   revokedAt?: number;
 };
 
+type MemoryReferralCode = { code: string; ownerId: string; status: string; createdAt: string };
+type MemoryReferral = {
+  id: string;
+  code: string;
+  ownerId: string;
+  referredUserId: string;
+  status: string;
+  signupReward: number;
+  operationReward: number;
+  reward: number;
+  eligibleAt?: string;
+  qualifiedOrderId?: string;
+  qualifiedAt?: string;
+  country: string;
+  createdAt: string;
+};
+
 // Ephemeral in-memory stores for local development/tests when DATABASE_URL is absent
 const memoryOrders = new Map<string, Record<string, unknown>>();
 const memoryQuotes = new Map<string, Record<string, unknown>>();
@@ -167,6 +185,12 @@ const memoryRoles = new Map<string, string[]>();
 const memoryOtp = new Map<string, { code: string; expires: number; purpose: string; attempts: number }>();
 const memorySessions = new Map<string, MemorySession>();
 const memoryKeys = new Map<string, { id: string; requestHash: string }>();
+const memoryReferralCodes = new Map<string, MemoryReferralCode>();
+const memoryReferrals = new Map<string, MemoryReferral>();
+
+const REFERRAL_SIGNUP_AFEX = 30;
+const REFERRAL_QUALIFIED_OP_AFEX = 50;
+const REFERRAL_MIN_ORDER_USD = 10;
 
 const sha = (value: string) => createHash('sha256').update(value).digest('hex');
 const asText = (v: unknown, max = 300) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
@@ -727,7 +751,7 @@ app.post('/auth/confirm', express.urlencoded({ extended: false, limit: '4kb' }),
     const verifiedEmail = verificationPayload?.user?.email?.trim().toLowerCase();
     const afribuildUserId = verificationPayload?.user?.user_metadata?.afribuild_user_id;
     if (response.ok && pool && verifiedEmail) {
-      await query(
+      const confirmed = await query<{ id: string }>(
         `UPDATE users SET
            email=CASE WHEN lower(pending_email)=lower($2) THEN pending_email ELSE email END,
            email_verified_at=now(),
@@ -735,9 +759,13 @@ app.post('/auth/confirm', express.urlencoded({ extended: false, limit: '4kb' }),
            pending_email=CASE WHEN lower(pending_email)=lower($2) THEN NULL ELSE pending_email END,
            updated_at=now()
          WHERE ($1::uuid IS NOT NULL AND id=$1::uuid AND (lower(email)=lower($2) OR lower(pending_email)=lower($2)))
-            OR ($1::uuid IS NULL AND (lower(email)=lower($2) OR lower(pending_email)=lower($2)))`,
+            OR ($1::uuid IS NULL AND (lower(email)=lower($2) OR lower(pending_email)=lower($2)))
+         RETURNING id`,
         [afribuildUserId || null, verifiedEmail]
       );
+      for (const row of confirmed.rows) {
+        await creditReferralSignupBonus(row.id);
+      }
     } else if (response.ok && verifiedEmail && afribuildUserId) {
       const account = memoryUsers.get(afribuildUserId);
       if (account && (account.email?.toLowerCase() === verifiedEmail || account.pendingEmail?.toLowerCase() === verifiedEmail)) {
@@ -745,6 +773,7 @@ app.post('/auth/confirm', express.urlencoded({ extended: false, limit: '4kb' }),
         account.emailVerifiedAt = Date.now();
         if (account.status === 'PENDING_VERIFICATION') account.status = 'ACTIVE';
         account.pendingEmail = undefined;
+        await creditReferralSignupBonus(account.id);
       }
     }
     if (!response.ok) {
@@ -789,6 +818,172 @@ type MarketSnapshot = {
 };
 
 let cachedMarket: MarketSnapshot | null = null;
+
+async function getReferralMinOrderXof(): Promise<number> {
+  const snapshot = await getLiveMarketSnapshot();
+  const usdt = snapshot.prices['USDT'];
+  const usdXof =
+    usdt && usdt.priceXof > 0
+      ? usdt.priceXof
+      : Object.values(snapshot.prices).find(p => p.priceUsd && p.priceUsd > 0 && p.priceXof > 0)
+        ? (() => {
+            const p = Object.values(snapshot.prices).find(item => item.priceUsd && item.priceUsd > 0 && item.priceXof > 0)!;
+            return p.priceXof / p.priceUsd!;
+          })()
+        : 607;
+  return Math.max(1, Math.round(usdXof * REFERRAL_MIN_ORDER_USD));
+}
+
+function buildReferralCode(): string {
+  return `AB${randomUUID().replace(/-/g, '').slice(0, 8).toUpperCase()}`;
+}
+
+async function getOrCreateReferralCode(userId: string): Promise<{ code: string; status: string; created_at: string }> {
+  if (pool) {
+    const existing = await query<{ code: string; status: string; created_at: Date }>(
+      "SELECT code,status,created_at FROM referral_codes WHERE owner_id=$1 AND status='ACTIVE' ORDER BY created_at DESC LIMIT 1",
+      [userId]
+    );
+    if (existing.rowCount) {
+      const row = existing.rows[0];
+      return { code: row.code, status: row.status, created_at: row.created_at.toISOString() };
+    }
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const code = buildReferralCode();
+      try {
+        const inserted = await query<{ code: string; status: string; created_at: Date }>(
+          'INSERT INTO referral_codes(code,owner_id) VALUES($1,$2) RETURNING code,status,created_at',
+          [code, userId]
+        );
+        const row = inserted.rows[0];
+        return { code: row.code, status: row.status, created_at: row.created_at.toISOString() };
+      } catch (err: any) {
+        if (err?.code !== '23505') throw err;
+      }
+    }
+    throw new Error('Impossible de générer un code de parrainage unique');
+  }
+
+  for (const item of memoryReferralCodes.values()) {
+    if (item.ownerId === userId && item.status === 'ACTIVE') {
+      return { code: item.code, status: item.status, created_at: item.createdAt };
+    }
+  }
+  const code = buildReferralCode();
+  const created = { code, ownerId: userId, status: 'ACTIVE', createdAt: new Date().toISOString() };
+  memoryReferralCodes.set(code, created);
+  return { code: created.code, status: created.status, created_at: created.createdAt };
+}
+
+async function linkReferralCode(referredUserId: string, rawCode: string, country: string, client?: PoolClient): Promise<'created' | 'already_linked'> {
+  const code = rawCode.trim().toUpperCase();
+  if (!code) return 'already_linked';
+  if (pool) {
+    const exec = client ? client.query.bind(client) : query;
+    const found = await exec<{ owner_id: string; status: string }>(
+      'SELECT owner_id,status FROM referral_codes WHERE code=$1',
+      [code]
+    );
+    if (!found.rowCount || found.rows[0].status !== 'ACTIVE') {
+      throw Object.assign(new Error('Code de parrainage invalide'), { statusCode: 404 });
+    }
+    if (found.rows[0].owner_id === referredUserId) {
+      throw Object.assign(new Error('Auto-parrainage interdit'), { statusCode: 400 });
+    }
+    const inserted = await exec<{ id: string }>(
+      `INSERT INTO referrals(id,code,referred_user_id,status,reward,signup_reward,operation_reward)
+       VALUES($1,$2,$3,'PENDING',0,0,0)
+       ON CONFLICT(referred_user_id) DO NOTHING
+       RETURNING id`,
+      [randomUUID(), code, referredUserId]
+    );
+    return inserted.rowCount ? 'created' : 'already_linked';
+  }
+
+  const found = memoryReferralCodes.get(code);
+  if (!found || found.status !== 'ACTIVE') {
+    throw Object.assign(new Error('Code de parrainage invalide'), { statusCode: 404 });
+  }
+  if (found.ownerId === referredUserId) {
+    throw Object.assign(new Error('Auto-parrainage interdit'), { statusCode: 400 });
+  }
+  if (memoryReferrals.has(referredUserId)) return 'already_linked';
+  memoryReferrals.set(referredUserId, {
+    id: randomUUID(),
+    code,
+    ownerId: found.ownerId,
+    referredUserId,
+    status: 'PENDING',
+    signupReward: 0,
+    operationReward: 0,
+    reward: 0,
+    country,
+    createdAt: new Date().toISOString(),
+  });
+  return 'created';
+}
+
+async function creditReferralSignupBonus(referredUserId: string, client?: PoolClient): Promise<void> {
+  if (pool) {
+    const exec = client ? client.query.bind(client) : query;
+    await exec(
+      `UPDATE referrals
+       SET signup_reward = $2,
+           reward = $2 + COALESCE(operation_reward, 0),
+           status = CASE WHEN COALESCE(operation_reward, 0) > 0 THEN 'QUALIFIED' ELSE 'SIGNED_UP' END,
+           eligible_at = COALESCE(eligible_at, now())
+       WHERE referred_user_id = $1 AND COALESCE(signup_reward, 0) = 0`,
+      [referredUserId, REFERRAL_SIGNUP_AFEX]
+    );
+    return;
+  }
+  const ref = memoryReferrals.get(referredUserId);
+  if (ref && ref.signupReward === 0) {
+    ref.signupReward = REFERRAL_SIGNUP_AFEX;
+    ref.reward = ref.signupReward + ref.operationReward;
+    ref.status = ref.operationReward > 0 ? 'QUALIFIED' : 'SIGNED_UP';
+    ref.eligibleAt = ref.eligibleAt || new Date().toISOString();
+  }
+}
+
+async function creditReferralOperationBonus(
+  referredUserId: string | null | undefined,
+  orderId: string,
+  fiatAmount: number | string,
+  client?: PoolClient
+): Promise<boolean> {
+  if (!referredUserId) return false;
+  const minXof = await getReferralMinOrderXof();
+  if (Number(fiatAmount) < minXof) return false;
+  if (pool) {
+    const exec = client ? client.query.bind(client) : query;
+    const updated = await exec<{ id: string }>(
+      `UPDATE referrals
+       SET operation_reward = $2,
+           reward = COALESCE(signup_reward, 0) + $2,
+           status = 'QUALIFIED',
+           qualified_order_id = $3,
+           qualified_at = COALESCE(qualified_at, now()),
+           eligible_at = COALESCE(eligible_at, now())
+       WHERE referred_user_id = $1 AND COALESCE(operation_reward, 0) = 0
+       RETURNING id`,
+      [referredUserId, REFERRAL_QUALIFIED_OP_AFEX, orderId]
+    );
+    return Boolean(updated.rowCount);
+  }
+  const ref = memoryReferrals.get(referredUserId);
+  if (ref && ref.operationReward === 0) {
+    ref.operationReward = REFERRAL_QUALIFIED_OP_AFEX;
+    ref.reward = ref.signupReward + ref.operationReward;
+    ref.status = 'QUALIFIED';
+    ref.qualifiedOrderId = orderId;
+    const nowIso = new Date().toISOString();
+    ref.qualifiedAt = ref.qualifiedAt || nowIso;
+    ref.eligibleAt = ref.eligibleAt || nowIso;
+    return true;
+  }
+  return false;
+}
 
 async function getLiveMarketSnapshot(): Promise<MarketSnapshot> {
   const now = Date.now();
@@ -1007,6 +1202,7 @@ app.post(
     const country = asText(req.body?.country || req.body?.pays || 'TG', 2).toUpperCase();
     const password = asText(req.body?.password || req.body?.motDePasse, 100);
     const telegramInitData = asText(req.body?.telegramInitData, 4096);
+    const referralCode = asText(req.body?.referralCode || req.body?.ref, 32).toUpperCase();
     const telegramUser = telegramInitData ? verifyTelegramInitData(telegramInitData) : null;
     if (telegramInitData && !telegramUser) return sendError(res, 401, 'Session Telegram invalide ou expiree');
 
@@ -1062,6 +1258,9 @@ app.post(
               [id, phone, email, country, displayName, passwordHash, telegramUser?.id || null]
             );
           }
+          if (referralCode) {
+            await linkReferralCode(id, referralCode, country, client);
+          }
           return { id };
         });
         userId = result.id;
@@ -1084,6 +1283,14 @@ app.post(
         return sendError(res, 403, 'Ce compte est suspendu ou ferme');
       }
       userId = existing?.id || randomUUID();
+      if (referralCode) {
+        try {
+          await linkReferralCode(userId, referralCode, country);
+        } catch (err: any) {
+          if (err?.statusCode) return sendError(res, err.statusCode, err.message);
+          throw err;
+        }
+      }
       user = {
         id: userId,
         phone,
@@ -1203,6 +1410,7 @@ app.post(
           [randomUUID(), destination, country]
         );
         if (!inserted.rowCount) throw new Error('Ce compte est suspendu ou fermé');
+        await creditReferralSignupBonus(inserted.rows[0].id, client);
         return inserted.rows[0].id;
       });
       const u = (
@@ -1265,6 +1473,7 @@ app.post(
       memoryUsers.set(destination, user);
       memoryUsers.set(user.id, user);
       userId = user.id;
+      await creditReferralSignupBonus(userId);
     }
 
     const tokens = await issueSessionTokens(userId, req.ip, mfaVerified);
@@ -2590,19 +2799,23 @@ app.post(
   '/v1/referrals/claim',
   auth,
   asyncRoute(async (req, res) => {
-    if (!pool) return sendError(res, 503, 'Programme de parrainage non configuré');
     const code = asText(req.body?.code, 32).toUpperCase();
-    const ref = await query<{ owner_id: string; status: string }>(
-      'SELECT owner_id,status FROM referral_codes WHERE code=$1',
-      [code]
-    );
-    if (!ref.rowCount || ref.rows[0].status !== 'ACTIVE') return sendError(res, 404, 'Code invalide');
-    if (ref.rows[0].owner_id === req.user!.id) return sendError(res, 400, 'Auto-parrainage interdit');
+    if (!code) return sendError(res, 400, 'Code de parrainage requis');
     try {
-      await query('INSERT INTO referrals(id,code,referred_user_id) VALUES($1,$2,$3)', [randomUUID(), code, req.user!.id]);
-      res.status(201).json({ status: 'PENDING' });
-    } catch {
-      return sendError(res, 409, 'Un code est déjà associé à ce compte');
+      const outcome = await linkReferralCode(req.user!.id, code, req.user!.country || 'TG');
+      if (outcome === 'already_linked') {
+        return sendError(res, 409, 'Un code est déjà associé à ce compte');
+      }
+      await creditReferralSignupBonus(req.user!.id);
+      return res.status(201).json({
+        status: 'SIGNED_UP',
+        code,
+        signupAfex: REFERRAL_SIGNUP_AFEX,
+        unit: 'AFEX',
+      });
+    } catch (err: any) {
+      if (err?.statusCode) return sendError(res, err.statusCode, err.message);
+      throw err;
     }
   })
 );
@@ -2800,31 +3013,45 @@ app.post(
     const action = asText(req.body?.action, 30);
     const reason = asText(req.body?.reason, 500);
     const txHash = asText(req.body?.externalReference, 160);
-    if (!reason || !['payment_received', 'crypto_sent'].includes(action)) return sendError(res, 400, 'Action et motif requis');
+    if (!reason || !['payment_received', 'crypto_sent', 'finalize'].includes(action)) return sendError(res, 400, 'Action et motif requis');
     if (action === 'crypto_sent' && !/^(?:0x)?[A-Za-z0-9_-]{32,128}$/.test(txHash)) return sendError(res, 400, 'Hash de transaction blockchain requis');
     try {
       const result = await transaction(async client => {
-        const found = await client.query('SELECT id,kind,status,crypto_asset,crypto_network,receive_address FROM orders WHERE id=$1 FOR UPDATE', [req.params.id]);
+        const found = await client.query('SELECT id,user_id,kind,status,fiat_amount,crypto_asset,crypto_network,receive_address FROM orders WHERE id=$1 FOR UPDATE', [req.params.id]);
         if (!found.rowCount || found.rows[0].kind !== 'buy') throw Object.assign(new Error('Commande d’achat introuvable'), { statusCode: 404 });
         const order = found.rows[0];
         const proofs = await client.query<{ proof_type: string }>('SELECT proof_type FROM order_proofs WHERE order_id=$1', [order.id]);
         const proofSet = new Set(proofs.rows.map(row => row.proof_type));
         let nextStatus = String(order.status);
-        let ref = action === 'crypto_sent' ? txHash : `manual-payment-${order.id}`;
+        let ref = action === 'crypto_sent' ? txHash : `manual-${action}-${order.id}`;
         if (action === 'payment_received') {
           const image = await client.query('SELECT id FROM buy_payment_proofs WHERE order_id=$1', [order.id]);
           if (!image.rowCount) throw Object.assign(new Error('Consultez la capture soumise avant de confirmer le paiement'), { statusCode: 409 });
           if (proofSet.has('FIAT_SETTLED')) throw Object.assign(new Error('Paiement déjà confirmé'), { statusCode: 409 });
           await client.query("INSERT INTO order_proofs(id,order_id,proof_type,source,external_reference,proof_digest,verified_at) SELECT $1,$2,'FIAT_SETTLED','manual_admin',bp.id::text,bp.content_sha256,now() FROM buy_payment_proofs bp WHERE bp.order_id=$2", [randomUUID(), order.id]);
           nextStatus = 'UNDER_REVIEW';
-        } else {
+        } else if (action === 'crypto_sent') {
           if (!proofSet.has('FIAT_SETTLED')) throw Object.assign(new Error('Confirmez le paiement après vérification de la capture'), { statusCode: 409 });
           if (proofSet.has('CRYPTO_DELIVERED')) throw Object.assign(new Error('Envoi crypto déjà enregistré'), { statusCode: 409 });
           if (!order.receive_address) throw Object.assign(new Error('Adresse de réception absente'), { statusCode: 409 });
           await client.query("INSERT INTO order_proofs(id,order_id,proof_type,source,external_reference,proof_digest,verified_at) VALUES($1,$2,'CRYPTO_DELIVERED','manual_admin',$3,$4,now())", [randomUUID(), order.id, txHash, sha(txHash)]);
           nextStatus = 'EXECUTING';
+        } else {
+          if (order.status !== 'EXECUTING') throw Object.assign(new Error('La commande doit être en exécution avant sa clôture'), { statusCode: 409 });
+          if (!proofSet.has('FIAT_SETTLED') || !proofSet.has('CRYPTO_DELIVERED')) {
+            throw Object.assign(new Error('Le paiement fiat et la livraison crypto doivent être prouvés avant la clôture'), { statusCode: 409 });
+          }
+          const reconciliation = await client.query(
+            "SELECT 1 FROM reconciliation_order_links l JOIN reconciliations r ON r.id=l.reconciliation_id WHERE l.order_id=$1 AND r.status='MATCHED' LIMIT 1",
+            [order.id]
+          );
+          if (!reconciliation.rowCount) throw Object.assign(new Error('Un rapprochement financier MATCHED est requis avant la clôture'), { statusCode: 409 });
+          nextStatus = 'COMPLETED';
         }
         await client.query('UPDATE orders SET status=$2,updated_at=now() WHERE id=$1', [order.id, nextStatus]);
+        if (nextStatus === 'COMPLETED' && order.status !== 'COMPLETED') {
+          await creditReferralOperationBonus(order.user_id, order.id, order.fiat_amount, client);
+        }
         await client.query('INSERT INTO order_events(id,order_id,event_type,old_status,new_status,actor_id,details) VALUES($1,$2,$3,$4,$5,$6,$7)', [randomUUID(), order.id, `BUY_${action.toUpperCase()}`, order.status, nextStatus, req.user!.id, JSON.stringify({ reason, externalReference: ref, asset: order.crypto_asset, network: order.crypto_network, receiveAddress: order.receive_address })]);
         await client.query('INSERT INTO audit_logs(id,actor_id,action,resource_type,resource_id,reason,correlation_id) VALUES($1,$2,$3,\'order\',$4,$5,$6)', [randomUUID(), req.user!.id, `BUY_${action.toUpperCase()}`, order.id, reason, req.correlationId]);
         return { id: order.id, status: nextStatus, fiatSettled: action === 'payment_received' || proofSet.has('FIAT_SETTLED'), cryptoDelivered: action === 'crypto_sent' || proofSet.has('CRYPTO_DELIVERED') };
@@ -3172,10 +3399,8 @@ app.post(
   '/v1/referrals/code',
   auth,
   asyncRoute(async (req, res) => {
-    if (!pool) return sendError(res, 503, 'Programme de parrainage non configuré');
-    const code = `AB${randomUUID().replace(/-/g, '').slice(0, 10).toUpperCase()}`;
-    await query('INSERT INTO referral_codes(code,owner_id) VALUES($1,$2)', [code, req.user!.id]);
-    res.status(201).json({ code });
+    const created = await getOrCreateReferralCode(req.user!.id);
+    res.status(201).json(created);
   })
 );
 
@@ -3183,15 +3408,111 @@ app.get(
   '/v1/referrals',
   auth,
   asyncRoute(async (req, res) => {
-    if (!pool) return res.json({ codes: [], referrals: [] });
-    const [codes, refs] = await Promise.all([
-      query('SELECT code,status,created_at FROM referral_codes WHERE owner_id=$1', [req.user!.id]),
-      query(
-        'SELECT r.status,r.reward,r.eligible_at,r.created_at,u.country FROM referrals r JOIN users u ON u.id=r.referred_user_id JOIN referral_codes c ON c.code=r.code WHERE c.owner_id=$1 ORDER BY r.created_at DESC',
+    const primary = await getOrCreateReferralCode(req.user!.id);
+    const minOrderXof = await getReferralMinOrderXof();
+
+    if (!pool) {
+      const codes = [...memoryReferralCodes.values()]
+        .filter(item => item.ownerId === req.user!.id)
+        .map(item => ({ code: item.code, status: item.status, created_at: item.createdAt }));
+      const refs = [...memoryReferrals.values()]
+        .filter(item => item.ownerId === req.user!.id)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .map(item => {
+          const u = memoryUsers.get(item.referredUserId);
+          return {
+            id: item.id,
+            status: item.status,
+            reward: item.reward,
+            signupReward: item.signupReward,
+            operationReward: item.operationReward,
+            eligible_at: item.eligibleAt || null,
+            qualified_at: item.qualifiedAt || null,
+            created_at: item.createdAt,
+            country: item.country,
+            displayName: u?.displayName || null,
+          };
+        });
+      const signupAfex = refs.reduce((sum, r) => sum + r.signupReward, 0);
+      const operationAfex = refs.reduce((sum, r) => sum + r.operationReward, 0);
+      return res.json({
+        unit: 'AFEX',
+        code: primary.code,
+        codes,
+        totalAfex: signupAfex + operationAfex,
+        signupAfex,
+        operationAfex,
+        signupBonusAfex: REFERRAL_SIGNUP_AFEX,
+        operationBonusAfex: REFERRAL_QUALIFIED_OP_AFEX,
+        minOrderUsd: REFERRAL_MIN_ORDER_USD,
+        minOrderXof,
+        valueDisplay: null,
+        valueStatus: 'UNAVAILABLE',
+        claimedCode: memoryReferrals.get(req.user!.id)?.code || null,
+        referrals: refs,
+      });
+    }
+
+    const [codes, refs, claimed] = await Promise.all([
+      query<{ code: string; status: string; created_at: Date }>(
+        'SELECT code,status,created_at FROM referral_codes WHERE owner_id=$1 ORDER BY created_at DESC',
         [req.user!.id]
       ),
+      query<{
+        id: string;
+        status: string;
+        reward: string;
+        signup_reward: string;
+        operation_reward: string;
+        eligible_at: Date | null;
+        qualified_at: Date | null;
+        created_at: Date;
+        country: string;
+        display_name: string | null;
+      }>(
+        `SELECT r.id,r.status,r.reward,COALESCE(r.signup_reward,0) AS signup_reward,COALESCE(r.operation_reward,0) AS operation_reward,
+                r.eligible_at,r.qualified_at,r.created_at,u.country,u.display_name
+         FROM referrals r
+         JOIN users u ON u.id=r.referred_user_id
+         JOIN referral_codes c ON c.code=r.code
+         WHERE c.owner_id=$1
+         ORDER BY r.created_at DESC`,
+        [req.user!.id]
+      ),
+      query<{ code: string; status: string }>('SELECT code,status FROM referrals WHERE referred_user_id=$1 LIMIT 1', [req.user!.id]),
     ]);
-    res.json({ codes: codes.rows, referrals: refs.rows });
+
+    const mappedRefs = refs.rows.map(row => ({
+      id: row.id,
+      status: row.status,
+      reward: Number(row.reward || 0),
+      signupReward: Number(row.signup_reward || 0),
+      operationReward: Number(row.operation_reward || 0),
+      eligible_at: row.eligible_at,
+      qualified_at: row.qualified_at,
+      created_at: row.created_at,
+      country: row.country,
+      displayName: row.display_name,
+    }));
+    const signupAfex = mappedRefs.reduce((sum, r) => sum + r.signupReward, 0);
+    const operationAfex = mappedRefs.reduce((sum, r) => sum + r.operationReward, 0);
+
+    res.json({
+      unit: 'AFEX',
+      code: primary.code,
+      codes: codes.rows,
+      totalAfex: signupAfex + operationAfex,
+      signupAfex,
+      operationAfex,
+      signupBonusAfex: REFERRAL_SIGNUP_AFEX,
+      operationBonusAfex: REFERRAL_QUALIFIED_OP_AFEX,
+      minOrderUsd: REFERRAL_MIN_ORDER_USD,
+      minOrderXof,
+      valueDisplay: null,
+      valueStatus: 'UNAVAILABLE',
+      claimedCode: claimed.rowCount ? claimed.rows[0].code : null,
+      referrals: mappedRefs,
+    });
   })
 );
 
@@ -3357,7 +3678,7 @@ app.post(
     try {
       const result = await transaction(async client => {
         const found = await client.query(
-          'SELECT id,kind,status FROM orders WHERE id=$1 FOR UPDATE',
+          'SELECT id,user_id,kind,status,fiat_amount FROM orders WHERE id=$1 FOR UPDATE',
           [req.params.id]
         );
         if (!found.rowCount) throw Object.assign(new Error('Ordre introuvable'), { statusCode: 404 });
@@ -3418,6 +3739,9 @@ app.post(
 
         if (newStatus !== oldStatus) {
           await client.query('UPDATE orders SET status=$2,updated_at=now() WHERE id=$1', [order.id, newStatus]);
+          if (newStatus === 'COMPLETED') {
+            await creditReferralOperationBonus(order.user_id, order.id, order.fiat_amount, client);
+          }
         }
         const eventDetails = { action, externalReference: recordedReference, reason };
         await client.query(
@@ -3749,7 +4073,18 @@ app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
   return sendError(res, 500, 'Erreur interne');
 });
 
-export const __testing = { memoryUsers, memoryRoles, memoryOtp, memorySessions, memoryOrders, memoryQuotes };
+export const __testing = {
+  memoryUsers,
+  memoryRoles,
+  memoryOtp,
+  memorySessions,
+  memoryOrders,
+  memoryQuotes,
+  memoryReferralCodes,
+  memoryReferrals,
+  creditReferralSignupBonus,
+  creditReferralOperationBonus,
+};
 
 if (!isTest) {
   app.listen(port, () =>

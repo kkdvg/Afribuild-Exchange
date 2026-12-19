@@ -265,3 +265,124 @@ test('POST /v1/auth/login enforces TOTP MFA when enabled', async () => {
   const noMfaBody = (await noMfa.json()) as { mfaRequired: boolean };
   assert.equal(noMfaBody.mfaRequired, true);
 });
+
+test('AFEX referral program awards 30 AFEX on code use and 50 AFEX on >= $10 completed operation', async () => {
+  function buildTelegramLogin(tgId: number, firstName: string) {
+    const authDate = Math.floor(Date.now() / 1000);
+    const pairs: [string, string][] = [
+      ['auth_date', String(authDate)],
+      ['user', JSON.stringify({ id: tgId, first_name: firstName })],
+    ];
+    const check = pairs
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([k, v]) => `${k}=${v}`)
+      .join('\n');
+    const secret = createHmac('sha256', 'WebAppData').update(process.env.TELEGRAM_BOT_TOKEN!).digest();
+    const hash = createHmac('sha256', secret).update(check).digest('hex');
+    return new URLSearchParams([...pairs, ['hash', hash]]).toString();
+  }
+
+  // 1. Sponsor logs in and gets referral code + unavailable value metadata
+  const sponsorLoginRes = await fetch(`${baseUrl}/v1/telegram/auth`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ initData: buildTelegramLogin(990001, 'Koffi') }),
+  });
+  assert.equal(sponsorLoginRes.status, 200);
+  const sponsorAuth = (await sponsorLoginRes.json()) as { accessToken: string; user: { id: string } };
+
+  const initialRefRes = await fetch(`${baseUrl}/v1/referrals`, {
+    headers: { Authorization: `Bearer ${sponsorAuth.accessToken}` },
+  });
+  assert.equal(initialRefRes.status, 200);
+  const initialRef = (await initialRefRes.json()) as {
+    unit: string;
+    code: string;
+    totalAfex: number;
+    valueDisplay: string | null;
+    valueStatus: string;
+    minOrderUsd: number;
+    minOrderXof: number;
+  };
+  assert.equal(initialRef.unit, 'AFEX');
+  assert.ok(initialRef.code.startsWith('AB'));
+  assert.equal(initialRef.totalAfex, 0);
+  assert.equal(initialRef.valueDisplay, null);
+  assert.equal(initialRef.valueStatus, 'UNAVAILABLE');
+  assert.equal(initialRef.minOrderUsd, 10);
+
+  // Self-referral must fail
+  const selfClaimRes = await fetch(`${baseUrl}/v1/referrals/claim`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${sponsorAuth.accessToken}`,
+    },
+    body: JSON.stringify({ code: initialRef.code }),
+  });
+  assert.equal(selfClaimRes.status, 400);
+
+  // 2. Friend signs in and claims sponsor's code -> +30 AFEX awarded to sponsor
+  const friendLoginRes = await fetch(`${baseUrl}/v1/telegram/auth`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ initData: buildTelegramLogin(990002, 'Afi') }),
+  });
+  assert.equal(friendLoginRes.status, 200);
+  const friendAuth = (await friendLoginRes.json()) as { accessToken: string; user: { id: string } };
+
+  const claimRes = await fetch(`${baseUrl}/v1/referrals/claim`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${friendAuth.accessToken}`,
+    },
+    body: JSON.stringify({ code: initialRef.code }),
+  });
+  assert.equal(claimRes.status, 201);
+  const claimBody = (await claimRes.json()) as { signupAfex: number; unit: string };
+  assert.equal(claimBody.signupAfex, 30);
+  assert.equal(claimBody.unit, 'AFEX');
+
+  // 3. Operation below $10 equivalent does NOT award +50 AFEX
+  const underMinAwarded = await testingRef.creditReferralOperationBonus(
+    friendAuth.user.id,
+    'order-under-min',
+    initialRef.minOrderXof - 1
+  );
+  assert.equal(underMinAwarded, false);
+
+  // 4. Completed operation >= $10 equivalent awards +50 AFEX once (total = 80 AFEX)
+  const qualifiedAwarded = await testingRef.creditReferralOperationBonus(
+    friendAuth.user.id,
+    'order-qualified-1',
+    initialRef.minOrderXof
+  );
+  assert.equal(qualifiedAwarded, true);
+
+  // Idempotent: second qualifying operation by same friend does not award another +50 AFEX
+  const secondOpAwarded = await testingRef.creditReferralOperationBonus(
+    friendAuth.user.id,
+    'order-qualified-2',
+    initialRef.minOrderXof * 2
+  );
+  assert.equal(secondOpAwarded, false);
+
+  // Verify sponsor totals
+  const finalRefRes = await fetch(`${baseUrl}/v1/referrals`, {
+    headers: { Authorization: `Bearer ${sponsorAuth.accessToken}` },
+  });
+  assert.equal(finalRefRes.status, 200);
+  const finalRef = (await finalRefRes.json()) as {
+    totalAfex: number;
+    signupAfex: number;
+    operationAfex: number;
+    referrals: { status: string; reward: number }[];
+  };
+  assert.equal(finalRef.signupAfex, 30);
+  assert.equal(finalRef.operationAfex, 50);
+  assert.equal(finalRef.totalAfex, 80);
+  assert.equal(finalRef.referrals.length, 1);
+  assert.equal(finalRef.referrals[0].status, 'QUALIFIED');
+  assert.equal(finalRef.referrals[0].reward, 80);
+});

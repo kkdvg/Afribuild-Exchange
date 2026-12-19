@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -9,7 +9,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { Stack, useRouter } from 'expo-router';
+import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { C, styles as s } from '../src/styles';
 import { API, saveSessionTokens } from '../src/AuthPanel';
@@ -27,6 +27,7 @@ const COUNTRIES = [
 
 export default function RegisterScreen() {
   const router = useRouter();
+  const params = useLocalSearchParams<{ ref?: string }>();
   const telegram = useTelegram();
   const [nom, setNom] = useState('');
   const [prenom, setPrenom] = useState('');
@@ -35,7 +36,28 @@ export default function RegisterScreen() {
   const [numero, setNumero] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [referralCode, setReferralCode] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+
+  useEffect(() => {
+    const paramRef = typeof params.ref === 'string' ? params.ref.trim().toUpperCase() : '';
+    if (paramRef) {
+      setReferralCode(paramRef);
+      try {
+        if (Platform.OS === 'web' && typeof window !== 'undefined') {
+          window.sessionStorage?.setItem('afribuild_ref', paramRef);
+        }
+      } catch {}
+      return;
+    }
+    try {
+      if (Platform.OS === 'web' && typeof window !== 'undefined') {
+        const searchRef = new URLSearchParams(window.location.search).get('ref')?.trim().toUpperCase();
+        const storedRef = window.sessionStorage?.getItem('afribuild_ref')?.trim().toUpperCase();
+        if (searchRef || storedRef) setReferralCode(searchRef || storedRef || '');
+      }
+    } catch {}
+  }, [params.ref]);
 
   const [otpStep, setOtpStep] = useState(false);
   const [fullPhone, setFullPhone] = useState('');
@@ -87,6 +109,7 @@ export default function RegisterScreen() {
           email: cleanEmail,
           country: country.code,
           password,
+          referralCode: referralCode.trim().toUpperCase() || undefined,
           telegramInitData: telegram.initData || undefined,
         }),
       });
@@ -358,7 +381,7 @@ export default function RegisterScreen() {
                     </View>
                   </View>
 
-                  <View style={{ marginBottom: 16 }}>
+                  <View style={{ marginBottom: 12 }}>
                     <Text style={s.selectorLabel}>Confirmer le mot de passe</Text>
                     <TextInput
                       value={confirmPassword}
@@ -367,6 +390,19 @@ export default function RegisterScreen() {
                       placeholder="••••••••"
                       placeholderTextColor={C.muted}
                       accessibilityLabel="Confirmation du mot de passe"
+                      style={s.addressInput}
+                    />
+                  </View>
+
+                  <View style={{ marginBottom: 16 }}>
+                    <Text style={s.selectorLabel}>Code de parrainage (facultatif)</Text>
+                    <TextInput
+                      value={referralCode}
+                      onChangeText={val => setReferralCode(val.toUpperCase())}
+                      autoCapitalize="characters"
+                      placeholder="Ex: AB12CD34"
+                      placeholderTextColor={C.muted}
+                      accessibilityLabel="Code de parrainage"
                       style={s.addressInput}
                     />
                   </View>
