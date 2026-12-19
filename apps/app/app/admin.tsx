@@ -29,6 +29,21 @@ const adminLabel = { color: '#64756D', fontSize: 11, fontWeight: '800' as const,
 type KycDocument = { id: string; documentType: string; mimeType: string; base64: string };
 type KycChecks = { documentReadable: boolean; identityMatches: boolean; selfieMatches: boolean; screeningCompleted: boolean };
 const emptyKycChecks: KycChecks = { documentReadable: false, identityMatches: false, selfieMatches: false, screeningCompleted: false };
+function formatCryptoUnits(value: unknown, symbol: unknown, network: unknown) {
+  if (value == null) return '—';
+  const decimals: Record<string, number> = { USDT: String(network).toLowerCase() === 'bep20' ? 18 : 6, USDC: 6, SOL: 9, GRAM: 9, BNB: 18, TRX: 6, XRP: 6, DOGE: 8 };
+  const precision = decimals[String(symbol)] ?? 6;
+  try {
+    const units = BigInt(String(value));
+    const scale = 10n ** BigInt(precision);
+    const whole = units / scale;
+    const fraction = (units % scale).toString().padStart(precision, '0').replace(/0+$/, '');
+    return `${whole}${fraction ? `.${fraction}` : ''}`;
+  } catch {
+    return String(value);
+  }
+}
+const formatFiat = (value: number) => new Intl.NumberFormat('fr-FR', { maximumFractionDigits: 0 }).format(value);
 
 export default function AdminPage() {
   const { lang, setLang, t } = useI18n();
@@ -46,6 +61,7 @@ export default function AdminPage() {
   const [refresh, setRefresh] = useState(0);
   const [pending, setPending] = useState<{ path: string; payload: Record<string, string | KycChecks> } | null>(null);
   const [reason, setReason] = useState('');
+  const [externalReference, setExternalReference] = useState('');
   const [kycDocuments, setKycDocuments] = useState<Record<string, KycDocument[]>>({});
   const [kycDocumentsLoading, setKycDocumentsLoading] = useState<string | null>(null);
   const [kycChecks, setKycChecks] = useState<Record<string, KycChecks>>({});
@@ -173,6 +189,7 @@ export default function AdminPage() {
   function decide(path: string, payload: Record<string, string | KycChecks>) {
     setPending({ path, payload });
     setReason('');
+    setExternalReference('');
   }
 
   async function loadKycDocuments(id: string) {
@@ -203,10 +220,16 @@ export default function AdminPage() {
     try {
       await adminApi(pending.path, {
         method: 'POST',
-        body: JSON.stringify({ ...pending.payload, reason: reason.trim() }),
+        body: JSON.stringify({ ...pending.payload, reason: reason.trim(), ...(String(pending.payload.action || '') === 'fiat_paid' ? { externalReference: externalReference.trim() } : {}) }),
       });
       setPending(null);
-      setNotice('Décision enregistrée et journalisée.');
+      setNotice(String(pending.payload.action || '') === 'crypto_received'
+        ? 'Réception crypto confirmée et journalisée.'
+        : String(pending.payload.action || '') === 'fiat_paid'
+          ? 'Paiement fiat enregistré avec sa référence.'
+          : String(pending.payload.action || '') === 'finalize'
+            ? 'Vente clôturée après rapprochement.'
+            : 'Décision enregistrée et journalisée.');
       setRefresh(v => v + 1);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Erreur de communication avec l’API');
@@ -415,10 +438,25 @@ export default function AdminPage() {
                   marginBottom: 16,
                 }}
               >
-                <Text style={{ fontSize: 14, fontWeight: '800', color: C.ink }}>Confirmer la décision de l'opérateur</Text>
-                <Text style={{ fontSize: 12, color: C.muted, marginTop: 4 }}>
-                  Un motif détaillé est exigé par la politique d'audit interne.
+                <Text style={{ fontSize: 14, fontWeight: '800', color: C.ink }}>
+                  {String(pending.payload.action || '') === 'crypto_received' ? 'Confirmer la réception des cryptos'
+                    : String(pending.payload.action || '') === 'fiat_paid' ? 'Enregistrer le paiement Mobile Money'
+                      : String(pending.payload.action || '') === 'finalize' ? 'Clôturer la vente'
+                        : 'Confirmer la décision de l’opérateur'}
                 </Text>
+                <Text style={{ fontSize: 12, color: C.muted, marginTop: 4 }}>
+                  Vérifiez les informations de la transaction. Chaque action est enregistrée dans le journal d’audit.
+                </Text>
+                {String(pending.payload.action || '') === 'fiat_paid' && (
+                  <TextInput
+                    value={externalReference}
+                    onChangeText={setExternalReference}
+                    autoCapitalize="none"
+                    placeholder="Référence du transfert Mobile Money"
+                    placeholderTextColor={C.muted}
+                    style={{ height: 46, borderWidth: 1, borderColor: C.line, borderRadius: 10, paddingHorizontal: 14, marginTop: 10, fontSize: 13, color: C.ink }}
+                  />
+                )}
                 <TextInput
                   value={reason}
                   onChangeText={setReason}
@@ -444,13 +482,13 @@ export default function AdminPage() {
                   </Pressable>
                   <Pressable
                     onPress={() => void confirmDecision()}
-                    disabled={!reason.trim()}
+                    disabled={!reason.trim() || (String(pending.payload.action || '') === 'fiat_paid' && !externalReference.trim())}
                     style={{
                       backgroundColor: C.green,
                       paddingHorizontal: 16,
                       paddingVertical: 12,
                       borderRadius: 10,
-                      opacity: reason.trim() ? 1 : 0.55,
+                      opacity: reason.trim() && (String(pending.payload.action || '') !== 'fiat_paid' || externalReference.trim()) ? 1 : 0.55,
                     }}
                   >
                     <Text style={{ fontSize: 12, fontWeight: '800', color: '#FFFFFF' }}>Confirmer et consigner</Text>
@@ -497,10 +535,47 @@ export default function AdminPage() {
                   title={`${String(row.kind || 'ORDRE').toUpperCase()} · ${String(row.crypto_asset || '')} ${
                     row.target_asset ? `→ ${row.target_asset}` : ''
                   }`}
-                  subtitle={`${String(row.fiat_amount || '')} ${String(row.fiat_currency || 'XOF')} · Statut: ${String(
-                    row.status
-                  )} · Réf: ${String(row.id).slice(0, 14)}`}
+                  subtitle={`Créé le ${String(row.created_at || '—').slice(0, 16)} · Réf. ${String(row.id).slice(0, 14)}`}
                 >
+                  {row.kind === 'sell' && (
+                    <View style={{ backgroundColor: '#F8FAF9', borderWidth: 1, borderColor: '#E2EAE6', borderRadius: 12, padding: 12, marginTop: 8 }}>
+                      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
+                        {[['Statut', row.status], ['Réseau', row.crypto_network], ['Mode', row.mode], ['Pays', row.country]].map(([label, value]) => (
+                          <View key={String(label)} style={{ paddingHorizontal: 9, paddingVertical: 6, borderRadius: 99, backgroundColor: '#EAF4EF' }}>
+                            <Text style={{ fontSize: 10, fontWeight: '800', color: C.green }}>{String(label)} · {String(value || '—')}</Text>
+                          </View>
+                        ))}
+                      </View>
+                      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 18 }}>
+                        <View style={{ minWidth: 120, flexGrow: 1 }}>
+                          <Text style={{ color: C.muted, fontSize: 10, fontWeight: '700' }}>CRYPTOS À RECEVOIR</Text>
+                          <Text style={{ color: C.ink, fontSize: 15, fontWeight: '900', marginTop: 3 }}>
+                            {formatCryptoUnits(row.source_crypto_amount, row.crypto_asset, row.crypto_network)} {String(row.crypto_asset || '')}
+                          </Text>
+                        </View>
+                        <View style={{ minWidth: 120, flexGrow: 1 }}>
+                          <Text style={{ color: C.muted, fontSize: 10, fontWeight: '700' }}>MONTANT À PAYER</Text>
+                          <Text style={{ color: C.ink, fontSize: 15, fontWeight: '900', marginTop: 3 }}>{formatFiat(Number(row.fiat_amount || 0))} XOF</Text>
+                        </View>
+                      </View>
+                      <Text style={{ color: C.muted, fontSize: 11, marginTop: 10 }}>
+                        Client : {String(row.customer_phone || row.customer_email || '—')} · Paiement vers : {String(row.payout_phone || '—')}
+                        {row.payout_name ? ` · ${String(row.payout_name)}` : ''}
+                      </Text>
+                      <Text style={{ color: C.muted, fontSize: 11, marginTop: 5 }}>
+                        Crypto : {row.crypto_received ? 'réception confirmée' : row.tx_hash ? 'hash soumis, à vérifier' : 'en attente du hash'} · Fiat : {row.fiat_paid ? 'paiement enregistré' : 'non payé'} · Rapprochement : {row.has_matched_reconciliation ? 'validé' : 'en attente'}
+                      </Text>
+                      {row.tx_hash ? (
+                        <View style={{ marginTop: 10, padding: 10, backgroundColor: '#FFFFFF', borderRadius: 9, borderWidth: 1, borderColor: '#DCE7E1' }}>
+                          <Text style={{ color: C.muted, fontSize: 10, fontWeight: '800', marginBottom: 4 }}>HASH DE TRANSACTION · {String(row.blockchain_status || 'SUBMITTED')}</Text>
+                          <Text selectable style={{ color: C.greenDark, fontSize: 11, fontFamily: 'monospace' }}>{String(row.tx_hash)}</Text>
+                        </View>
+                      ) : (
+                        <Text style={{ color: C.muted, fontSize: 11, marginTop: 10 }}>Aucun hash de transaction soumis.</Text>
+                      )}
+                      {!!row.deposit_address && <Text selectable style={{ color: C.muted, fontSize: 10, marginTop: 8 }}>Adresse de dépôt : {String(row.deposit_address)}</Text>}
+                    </View>
+                  )}
                   <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
                     <Action
                       text="Valider l’ordre"
@@ -512,6 +587,24 @@ export default function AdminPage() {
                       onPress={() => void decide(`/v1/admin/orders/${row.id}/review`, { decision: 'reject' })}
                     />
                   </View>
+                  {row.kind === 'sell' && (
+                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
+                      {!!row.tx_hash && !row.crypto_received && (
+                        <Action text="Confirmer crypto reçue" onPress={() => decide(`/v1/admin/orders/${row.id}/sale-action`, { action: 'crypto_received' })} />
+                      )}
+                      {!!row.crypto_received && !row.fiat_paid && (
+                        <Action text="Marquer fiat payé" onPress={() => decide(`/v1/admin/orders/${row.id}/sale-action`, { action: 'fiat_paid' })} />
+                      )}
+                      {!!row.crypto_received && !!row.fiat_paid && !!row.has_matched_reconciliation && row.status !== 'COMPLETED' && (
+                        <Action text="Clôturer la vente" onPress={() => decide(`/v1/admin/orders/${row.id}/sale-action`, { action: 'finalize' })} />
+                      )}
+                      {!!row.crypto_received && !!row.fiat_paid && !row.has_matched_reconciliation && row.status !== 'COMPLETED' && (
+                        <Text style={{ color: '#9A6700', fontSize: 11, lineHeight: 16, marginTop: 4 }}>
+                          Preuves reçues. Créez et validez le rapprochement financier avant de clôturer.
+                        </Text>
+                      )}
+                    </View>
+                  )}
                 </Card>
               ))}
 

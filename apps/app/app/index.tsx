@@ -147,6 +147,9 @@ export default function Home() {
   const [selectedOrder, setSelectedOrder] = useState<Record<string, any> | null>(null);
   const [copiedDepositAddressFor, setCopiedDepositAddressFor] = useState<string | null>(null);
   const [depositCopyError, setDepositCopyError] = useState('');
+  const [transactionHash, setTransactionHash] = useState('');
+  const [transactionHashBusy, setTransactionHashBusy] = useState(false);
+  const [transactionHashError, setTransactionHashError] = useState('');
   const [activityFilter, setActivityFilter] = useState<'all' | 'buy' | 'sell'>('all');
 
   // Settings Accordion State
@@ -189,6 +192,28 @@ export default function Home() {
     } catch {
       setCopiedDepositAddressFor(null);
       setDepositCopyError('Impossible de copier. Sélectionnez puis copiez l’adresse manuellement.');
+    }
+  }
+
+  async function submitTransactionHash() {
+    if (!selectedOrder) return;
+    setTransactionHashBusy(true);
+    setTransactionHashError('');
+    try {
+      const response = await authFetch(`/v1/orders/${encodeURIComponent(String(selectedOrder.id))}/transaction-hash`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ txHash: transactionHash.trim() }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Impossible d’enregistrer le hash');
+      const updated: Record<string, any> = { ...selectedOrder, id: selectedOrder.id, tx_hash: data.txHash };
+      setSelectedOrder(updated);
+      setOrders(current => current.map(order => order.id === updated.id ? updated : order));
+    } catch (error) {
+      setTransactionHashError(error instanceof Error ? error.message : 'Impossible d’enregistrer le hash');
+    } finally {
+      setTransactionHashBusy(false);
     }
   }
 
@@ -329,6 +354,11 @@ export default function Home() {
     idempotencyKey.current = null;
     setNotice(null);
   }, [kind, selectedAssetSymbol, selectedAssetNetwork]);
+
+  useEffect(() => {
+    setTransactionHash(String(selectedOrder?.tx_hash || ''));
+    setTransactionHashError('');
+  }, [selectedOrder?.id]);
 
   // Load saved token, server health & live market prices (refreshed every 60s)
   useEffect(() => {
@@ -2188,6 +2218,37 @@ export default function Home() {
                       <Text style={{ fontSize: 11, lineHeight: 16, color: C.muted, marginTop: 10 }}>
                         Envoyez uniquement ce montant de {String(selectedOrder.crypto_asset)} sur le réseau {String(selectedOrder.crypto_network)} à cette adresse. Vérifiez le réseau avant l’envoi.
                       </Text>
+                      {selectedOrder.tx_hash || selectedOrder.blockchain?.[0]?.tx_hash ? (
+                        <View style={{ marginTop: 14 }}>
+                          <Text style={s.depositTitle}>Hash de transaction soumis</Text>
+                          <Text selectable style={s.depositAddress}>{String(selectedOrder.tx_hash || selectedOrder.blockchain?.[0]?.tx_hash)}</Text>
+                          <Text style={{ fontSize: 11, lineHeight: 16, color: C.muted, marginTop: 8 }}>Le hash est enregistré pour vérification. Sa saisie seule ne confirme pas encore la réception des fonds.</Text>
+                        </View>
+                      ) : (
+                        <View style={{ marginTop: 14 }}>
+                          <Text style={s.depositTitle}>Après l’envoi, collez ici le hash de la transaction</Text>
+                          <TextInput
+                            value={transactionHash}
+                            onChangeText={setTransactionHash}
+                            autoCapitalize="none"
+                            autoCorrect={false}
+                            placeholder="Hash de transaction blockchain"
+                            placeholderTextColor={C.mutedLight}
+                            accessibilityLabel="Hash de votre transaction crypto"
+                            style={s.addressInput}
+                          />
+                          <Pressable
+                            onPress={() => void submitTransactionHash()}
+                            disabled={transactionHashBusy || !transactionHash.trim()}
+                            accessibilityRole="button"
+                            style={[s.primaryButton, { alignSelf: 'flex-start', minHeight: 42, marginTop: 10, paddingHorizontal: 14, opacity: transactionHashBusy || !transactionHash.trim() ? 0.55 : 1 }]}
+                          >
+                            <Text style={s.primaryButtonText}>{transactionHashBusy ? 'Enregistrement…' : 'Envoyer le hash'}</Text>
+                          </Pressable>
+                          {!!transactionHashError && <Text style={{ color: C.danger, fontSize: 11, marginTop: 6 }}>{transactionHashError}</Text>}
+                          <Text style={{ fontSize: 11, lineHeight: 16, color: C.muted, marginTop: 8 }}>Le hash sera transmis à l’équipe pour vérifier l’envoi. Ne le soumettez qu’après avoir envoyé les cryptos.</Text>
+                        </View>
+                      )}
                       </>
                     ) : (
                       <>

@@ -2111,7 +2111,7 @@ app.post(
           id,
           initialStatus,
           req.user!.id,
-          JSON.stringify({ mode: effectiveMode, paymentMethod: method.id, payoutPhone, network: orderAsset!.network }),
+          JSON.stringify({ mode: effectiveMode, paymentMethod: method.id, payoutPhone, payoutName, network: orderAsset!.network }),
         ]
       );
       const resultOrder = {
@@ -2144,7 +2144,7 @@ app.get(
     }
     const limit = Math.max(1, Math.min(100, Number(req.query.limit) || 20));
     const r = await query(
-      'SELECT id,kind,status,mode,fiat_currency,fiat_amount,crypto_asset,crypto_network,target_asset,crypto_amount,source_crypto_amount,receive_address,receive_memo,deposit_address,created_at,updated_at FROM orders WHERE user_id=$1 ORDER BY created_at DESC LIMIT $2',
+      'SELECT o.id,o.kind,o.status,o.mode,o.fiat_currency,o.fiat_amount,o.crypto_asset,o.crypto_network,o.target_asset,o.crypto_amount,o.source_crypto_amount,o.receive_address,o.receive_memo,o.deposit_address,o.created_at,o.updated_at,(SELECT b.tx_hash FROM blockchain_events b WHERE b.order_id=o.id ORDER BY b.created_at DESC LIMIT 1) AS tx_hash FROM orders o WHERE o.user_id=$1 ORDER BY o.created_at DESC LIMIT $2',
       [req.user!.id, limit]
     );
     res.json({ items: r.rows, nextCursor: null });
@@ -2187,6 +2187,66 @@ app.get(
       blockchain: chain.rows,
       executions: executions.rows,
     });
+  })
+);
+
+app.post(
+  '/v1/orders/:id/transaction-hash',
+  auth,
+  asyncRoute(async (req, res) => {
+    const txHash = asText(req.body?.txHash, 160);
+    if (!/^(?:0x)?[A-Za-z0-9_-]{32,128}$/.test(txHash)) {
+      return sendError(res, 400, 'Hash de transaction invalide');
+    }
+
+    if (!pool) {
+      const order = memoryOrders.get(req.params.id);
+      if (!order || order.user_id !== req.user!.id) return sendError(res, 404, 'Ordre introuvable');
+      if (order.kind !== 'sell') return sendError(res, 400, 'Le hash est réservé aux ventes de crypto');
+      if (order.tx_hash) return sendError(res, 409, 'Un hash a déjà été soumis pour cette vente');
+      order.tx_hash = txHash;
+      order.blockchain = [{ network_id: String(order.crypto_network || '').toLowerCase(), tx_hash: txHash, status: 'SUBMITTED', confirmations: 0 }];
+      return res.status(201).json({ txHash, status: 'SUBMITTED' });
+    }
+
+    try {
+      const result = await transaction(async client => {
+        const found = await client.query(
+          'SELECT id,kind,status,crypto_asset,crypto_network,source_crypto_amount,deposit_address FROM orders WHERE id=$1 AND user_id=$2 FOR UPDATE',
+          [req.params.id, req.user!.id]
+        );
+        if (!found.rowCount) throw Object.assign(new Error('Ordre introuvable'), { statusCode: 404 });
+        const order = found.rows[0];
+        if (order.kind !== 'sell') throw Object.assign(new Error('Le hash est réservé aux ventes de crypto'), { statusCode: 400 });
+        if (!['AWAITING_CRYPTO', 'UNDER_REVIEW'].includes(order.status)) {
+          throw Object.assign(new Error('Cette vente n’accepte plus de hash de transaction'), { statusCode: 409 });
+        }
+        const networkIds: Record<string, string> = {
+          tron: 'tron', bep20: 'bsc', bsc: 'bsc', ton: 'ton', solana: 'solana', ripple: 'ripple', dogecoin: 'dogecoin',
+        };
+        const networkId = networkIds[String(order.crypto_network).toLowerCase()];
+        if (!networkId) throw Object.assign(new Error('Réseau non pris en charge pour la vérification'), { statusCode: 400 });
+        const existing = await client.query('SELECT tx_hash FROM blockchain_events WHERE order_id=$1', [order.id]);
+        if (existing.rowCount) throw Object.assign(new Error('Un hash a déjà été soumis pour cette vente'), { statusCode: 409 });
+        await client.query(
+          `INSERT INTO blockchain_events(id,order_id,network_id,tx_hash,address,amount,confirmations,status)
+           VALUES($1,$2,$3,$4,$5,$6,0,'SUBMITTED')`,
+          [randomUUID(), order.id, networkId, txHash, order.deposit_address, order.source_crypto_amount]
+        );
+        await client.query(
+          `INSERT INTO order_events(id,order_id,event_type,old_status,new_status,actor_id,details)
+           VALUES($1,$2,'CRYPTO_TX_HASH_SUBMITTED',$3,$3,$4,$5)`,
+          [randomUUID(), order.id, order.status, req.user!.id, JSON.stringify({ txHash, networkId })]
+        );
+        return { txHash, status: 'SUBMITTED' };
+      });
+      return res.status(201).json(result);
+    } catch (error) {
+      const e = error as { statusCode?: number; code?: string; message?: string };
+      if (e.code === '23505') return sendError(res, 409, 'Ce hash de transaction a déjà été soumis');
+      if (e.statusCode) return sendError(res, e.statusCode, e.message || 'Impossible d’enregistrer le hash');
+      throw error;
+    }
   })
 );
 
@@ -2591,7 +2651,17 @@ app.get(
     const status = asText(req.query.status, 30);
     const { limit, offset } = getPagination(req);
     const r = await query(
-      "SELECT id,user_id,kind,country,status,fiat_amount,fiat_currency,crypto_asset,target_asset,created_at FROM orders WHERE ($1='' OR status=$1) ORDER BY created_at DESC LIMIT $2 OFFSET $3",
+      `SELECT o.id,o.user_id,o.kind,o.country,o.status,o.mode,o.fiat_amount,o.fiat_currency,o.crypto_asset,o.crypto_network,o.source_crypto_amount,o.deposit_address,o.created_at,
+        u.phone AS customer_phone,u.email AS customer_email,
+        oe.details->>'payoutPhone' AS payout_phone,oe.details->>'payoutName' AS payout_name,
+        (SELECT b.tx_hash FROM blockchain_events b WHERE b.order_id=o.id ORDER BY b.created_at DESC LIMIT 1) AS tx_hash,
+        (SELECT b.status FROM blockchain_events b WHERE b.order_id=o.id ORDER BY b.created_at DESC LIMIT 1) AS blockchain_status,
+        EXISTS(SELECT 1 FROM order_proofs p WHERE p.order_id=o.id AND p.proof_type='CRYPTO_RECEIVED') AS crypto_received,
+        EXISTS(SELECT 1 FROM order_proofs p WHERE p.order_id=o.id AND p.proof_type='FIAT_PAID') AS fiat_paid,
+        EXISTS(SELECT 1 FROM reconciliation_order_links l JOIN reconciliations r ON r.id=l.reconciliation_id WHERE l.order_id=o.id AND r.status='MATCHED') AS has_matched_reconciliation
+       FROM orders o LEFT JOIN users u ON u.id=o.user_id
+       LEFT JOIN LATERAL (SELECT details FROM order_events WHERE order_id=o.id AND event_type='ORDER_CREATED' ORDER BY created_at LIMIT 1) oe ON true
+       WHERE ($1='' OR o.status=$1) ORDER BY o.created_at DESC LIMIT $2 OFFSET $3`,
       [status, limit, offset]
     );
     res.json({ items: r.rows, limit, offset });
@@ -3094,6 +3164,111 @@ app.post(
       return next;
     });
     res.json({ id: req.params.id, status: updated, realExecution: realOpsEnabled });
+  })
+);
+
+app.post(
+  '/v1/admin/orders/:id/sale-action',
+  auth,
+  internal,
+  requireRoles('payments', 'supervisor', 'admin'),
+  asyncRoute(async (req, res) => {
+    if (!pool) return sendError(res, 503, 'Base de données requise');
+    const action = asText(req.body?.action, 30);
+    const reason = asText(req.body?.reason, 500);
+    const externalReference = asText(req.body?.externalReference, 160);
+    if (!['crypto_received', 'fiat_paid', 'finalize'].includes(action) || !reason) {
+      return sendError(res, 400, 'Action et motif détaillé requis');
+    }
+    if (action === 'fiat_paid' && !externalReference) {
+      return sendError(res, 400, 'Référence du transfert Mobile Money requise');
+    }
+
+    try {
+      const result = await transaction(async client => {
+        const found = await client.query(
+          'SELECT id,kind,status FROM orders WHERE id=$1 FOR UPDATE',
+          [req.params.id]
+        );
+        if (!found.rowCount) throw Object.assign(new Error('Ordre introuvable'), { statusCode: 404 });
+        const order = found.rows[0];
+        if (order.kind !== 'sell') throw Object.assign(new Error('Ces actions sont réservées aux ventes crypto'), { statusCode: 400 });
+
+        const proofTypes = await client.query<{ proof_type: string }>(
+          'SELECT proof_type FROM order_proofs WHERE order_id=$1', [order.id]
+        );
+        const proofSet = new Set(proofTypes.rows.map(row => row.proof_type));
+        let oldStatus = String(order.status);
+        let newStatus = oldStatus;
+        let recordedReference = externalReference;
+
+        if (action === 'crypto_received') {
+          if (!['AWAITING_CRYPTO', 'CRYPTO_DETECTED', 'UNDER_REVIEW'].includes(oldStatus)) {
+            throw Object.assign(new Error('Le statut de cette vente ne permet plus de confirmer la réception crypto'), { statusCode: 409 });
+          }
+          if (proofSet.has('CRYPTO_RECEIVED')) throw Object.assign(new Error('La réception crypto a déjà été confirmée'), { statusCode: 409 });
+          const chain = await client.query<{ tx_hash: string; status: string }>(
+            "SELECT tx_hash,status FROM blockchain_events WHERE order_id=$1 AND status IN ('SUBMITTED','CONFIRMED') ORDER BY created_at DESC LIMIT 1",
+            [order.id]
+          );
+          if (!chain.rowCount) throw Object.assign(new Error('Aucun hash de transaction soumis à vérifier'), { statusCode: 409 });
+          recordedReference = chain.rows[0].tx_hash;
+          await client.query(
+            "UPDATE blockchain_events SET status='CONFIRMED',confirmations=GREATEST(confirmations,1),occurred_at=COALESCE(occurred_at,now()) WHERE order_id=$1 AND tx_hash=$2",
+            [order.id, recordedReference]
+          );
+          await client.query(
+            "INSERT INTO order_proofs(id,order_id,proof_type,source,external_reference,proof_digest,verified_at) VALUES($1,$2,'CRYPTO_RECEIVED','manual_admin',$3,$4,now())",
+            [randomUUID(), order.id, recordedReference, sha(recordedReference)]
+          );
+          if (oldStatus === 'AWAITING_CRYPTO') newStatus = 'CRYPTO_DETECTED';
+        } else if (action === 'fiat_paid') {
+          if (!['CRYPTO_DETECTED', 'UNDER_REVIEW', 'EXECUTING'].includes(oldStatus)) {
+            throw Object.assign(new Error('La vente doit être en vérification ou en exécution avant d’enregistrer le paiement'), { statusCode: 409 });
+          }
+          if (!proofSet.has('CRYPTO_RECEIVED')) throw Object.assign(new Error('Confirmez d’abord la réception crypto après vérification du hash'), { statusCode: 409 });
+          if (proofSet.has('FIAT_PAID')) throw Object.assign(new Error('Le paiement fiat a déjà été enregistré'), { statusCode: 409 });
+          await client.query(
+            "INSERT INTO order_proofs(id,order_id,proof_type,source,external_reference,proof_digest,verified_at) VALUES($1,$2,'FIAT_PAID','manual_admin',$3,$4,now())",
+            [randomUUID(), order.id, externalReference, sha(externalReference)]
+          );
+          if (['CRYPTO_DETECTED', 'UNDER_REVIEW'].includes(oldStatus)) newStatus = 'EXECUTING';
+        } else {
+          if (oldStatus !== 'EXECUTING') throw Object.assign(new Error('La vente doit être en exécution avant sa clôture'), { statusCode: 409 });
+          if (!proofSet.has('CRYPTO_RECEIVED') || !proofSet.has('FIAT_PAID')) {
+            throw Object.assign(new Error('La réception crypto et le paiement fiat doivent être prouvés avant la clôture'), { statusCode: 409 });
+          }
+          const reconciliation = await client.query(
+            "SELECT 1 FROM reconciliation_order_links l JOIN reconciliations r ON r.id=l.reconciliation_id WHERE l.order_id=$1 AND r.status='MATCHED' LIMIT 1",
+            [order.id]
+          );
+          if (!reconciliation.rowCount) throw Object.assign(new Error('Un rapprochement financier MATCHED est requis avant la clôture'), { statusCode: 409 });
+          newStatus = 'COMPLETED';
+        }
+
+        if (newStatus !== oldStatus) {
+          await client.query('UPDATE orders SET status=$2,updated_at=now() WHERE id=$1', [order.id, newStatus]);
+        }
+        const eventDetails = { action, externalReference: recordedReference, reason };
+        await client.query(
+          'INSERT INTO order_events(id,order_id,event_type,old_status,new_status,actor_id,details) VALUES($1,$2,$3,$4,$5,$6,$7)',
+          [randomUUID(), order.id, `SALE_${action.toUpperCase()}`, oldStatus, newStatus, req.user!.id, JSON.stringify(eventDetails)]
+        );
+        await client.query(
+          'INSERT INTO audit_logs(id,actor_id,action,resource_type,resource_id,reason,old_value,new_value,correlation_id) VALUES($1,$2,$3,\'order\',$4,$5,$6,$7,$8)',
+          [randomUUID(), req.user!.id, `SALE_${action.toUpperCase()}`, order.id, reason, JSON.stringify({ status: oldStatus }), JSON.stringify({ status: newStatus, ...eventDetails }), req.correlationId]
+        );
+        const fiatPaid = proofSet.has('FIAT_PAID') || action === 'fiat_paid';
+        const cryptoReceived = proofSet.has('CRYPTO_RECEIVED') || action === 'crypto_received';
+        return { id: order.id, status: newStatus, cryptoReceived, fiatPaid, reconciliationRequired: cryptoReceived && fiatPaid && newStatus !== 'COMPLETED' };
+      });
+      return res.json(result);
+    } catch (error) {
+      const e = error as { statusCode?: number; code?: string; message?: string };
+      if (e.statusCode) return sendError(res, e.statusCode, e.message || 'Action impossible');
+      if (e.code === '23505') return sendError(res, 409, 'Cette preuve a déjà été enregistrée');
+      throw error;
+    }
   })
 );
 
