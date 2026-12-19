@@ -33,6 +33,7 @@ declare global {
       user?: { id: string; email?: string; phone?: string; status?: string; country?: string };
       sessionId?: string;
       sessionMfaVerified?: boolean;
+      backofficeSession?: boolean;
       correlationId?: string;
       rawBody?: Buffer;
       internalRoles?: string[];
@@ -153,6 +154,7 @@ type MemorySession = {
   userId: string;
   refreshTokenHash: string;
   mfaVerified: boolean;
+  backoffice?: boolean;
   expiresAt: number;
   revokedAt?: number;
 };
@@ -332,7 +334,7 @@ function verifyTotp(secret: string, code: string, now = Date.now()) {
   return false;
 }
 
-async function issueSessionTokens(userId: string, ip: string | undefined, mfaVerified: boolean, client?: import('pg').PoolClient) {
+async function issueSessionTokens(userId: string, ip: string | undefined, mfaVerified: boolean, client?: import('pg').PoolClient, backoffice = false) {
   const sessionId = randomUUID();
   const nowSec = Math.floor(Date.now() / 1000);
   const accessExp = nowSec + ACCESS_TOKEN_TTL_SECONDS;
@@ -342,10 +344,10 @@ async function issueSessionTokens(userId: string, ip: string | undefined, mfaVer
   const refreshHash = sha(refreshToken);
 
   if (pool) {
-    const insertSession = `INSERT INTO user_sessions(id, user_id, token_hash, refresh_token_hash, ip_hash, mfa_verified_at, expires_at)
-       VALUES($1, $2, $3, $4, $5, CASE WHEN $6 THEN now() ELSE NULL END, to_timestamp($7))`;
+    const insertSession = `INSERT INTO user_sessions(id, user_id, token_hash, refresh_token_hash, ip_hash, mfa_verified_at, expires_at, is_backoffice)
+       VALUES($1, $2, $3, $4, $5, CASE WHEN $6 THEN now() ELSE NULL END, to_timestamp($7), $8)`;
     const params =
-      [sessionId, userId, sha(accessToken), refreshHash, hashIp(ip), mfaVerified, refreshExp] as const;
+      [sessionId, userId, sha(accessToken), refreshHash, hashIp(ip), mfaVerified, refreshExp, backoffice] as const;
     if (client) {
       await client.query(insertSession, [...params]);
     } else {
@@ -360,6 +362,7 @@ async function issueSessionTokens(userId: string, ip: string | undefined, mfaVer
       userId,
       refreshTokenHash: refreshHash,
       mfaVerified,
+      backoffice,
       expiresAt: refreshExp * 1000,
     });
   }
@@ -380,8 +383,9 @@ const auth = asyncRoute(async (req, res, next) => {
       phone: string | null;
       country: string;
       mfa_verified_at: Date | null;
+      is_backoffice: boolean;
     }>(
-      `SELECT u.id, u.status, u.email, u.phone, u.country, s.mfa_verified_at
+      `SELECT u.id, u.status, u.email, u.phone, u.country, s.mfa_verified_at, s.is_backoffice
        FROM user_sessions s
        JOIN users u ON u.id = s.user_id
        WHERE s.id = $1 AND s.user_id = $2 AND s.revoked_at IS NULL AND s.expires_at > now()`,
@@ -399,6 +403,7 @@ const auth = asyncRoute(async (req, res, next) => {
     };
     req.sessionId = payload.sid;
     req.sessionMfaVerified = !!result.rows[0].mfa_verified_at;
+    req.backofficeSession = result.rows[0].is_backoffice;
     return next();
   }
 
@@ -410,6 +415,7 @@ const auth = asyncRoute(async (req, res, next) => {
   req.user = { id: user.id, email: user.email, phone: user.phone, country: user.country, status: user.status };
   req.sessionId = payload.sid;
   req.sessionMfaVerified = session.mfaVerified;
+  req.backofficeSession = session.backoffice;
   next();
 });
 
@@ -418,6 +424,10 @@ const optionalAuth = (req: Request, res: Response, next: NextFunction) =>
 
 const internal = asyncRoute(async (req, res, next) => {
   if (!req.user) return sendError(res, 401, 'Authentification requise');
+  if (req.backofficeSession) {
+    req.internalRoles = ['admin'];
+    return next();
+  }
   const allow = (
     process.env.INTERNAL_ROLES ||
     'supervisor,compliance,finance,marketing,support,payments,crypto,treasury,auditor,admin'
@@ -1383,9 +1393,10 @@ app.post(
         id: string;
         user_id: string;
         mfa_verified_at: Date | null;
+        is_backoffice: boolean;
         status: string;
       }>(
-        `SELECT s.id, s.user_id, s.mfa_verified_at, u.status
+        `SELECT s.id, s.user_id, s.mfa_verified_at, s.is_backoffice, u.status
          FROM user_sessions s
          JOIN users u ON u.id = s.user_id
          WHERE s.refresh_token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > now()`,
@@ -1396,7 +1407,7 @@ app.post(
       }
       const old = session.rows[0];
       await query('UPDATE user_sessions SET revoked_at=now() WHERE id=$1', [old.id]);
-      const tokens = await issueSessionTokens(old.user_id, req.ip, !!old.mfa_verified_at);
+      const tokens = await issueSessionTokens(old.user_id, req.ip, !!old.mfa_verified_at, undefined, old.is_backoffice);
       return res.json({ ...tokens, tokenType: 'Bearer' });
     }
 
@@ -1405,7 +1416,7 @@ app.post(
     );
     if (!existing) return sendError(res, 401, 'Session expirée ou révoquée');
     existing.revokedAt = Date.now();
-    const tokens = await issueSessionTokens(existing.userId, req.ip, existing.mfaVerified);
+    const tokens = await issueSessionTokens(existing.userId, req.ip, existing.mfaVerified, undefined, existing.backoffice);
     res.json({ ...tokens, tokenType: 'Bearer' });
   })
 );
@@ -3032,11 +3043,11 @@ app.post(
     const passwordMatches = suppliedPassword.length === expectedPassword.length && timingSafeEqual(Buffer.from(suppliedPassword), Buffer.from(expectedPassword));
     if (!usernameMatches || !passwordMatches) return sendError(res, 401, 'Nom d’utilisateur ou mot de passe incorrect');
     if (!pool) return sendError(res, 503, 'Base de données requise pour ouvrir le backoffice');
-    const administrator = await query<{ id: string }>(
-      "SELECT u.id FROM users u JOIN user_roles r ON r.user_id=u.id WHERE u.status='ACTIVE' AND r.role='admin' AND r.revoked_at IS NULL ORDER BY r.granted_at ASC LIMIT 1"
+    const account = await query<{ id: string }>(
+      "SELECT id FROM users WHERE status='ACTIVE' ORDER BY created_at ASC LIMIT 1"
     );
-    if (!administrator.rowCount) return sendError(res, 503, 'Aucun compte administrateur actif n’est configuré dans la base');
-    const tokens = await issueSessionTokens(administrator.rows[0].id, req.ip, true);
+    if (!account.rowCount) return sendError(res, 503, 'Aucun compte utilisateur actif n’est disponible dans la base');
+    const tokens = await issueSessionTokens(account.rows[0].id, req.ip, true, undefined, true);
     res.json({ ...tokens, tokenType: 'Bearer' });
   })
 );

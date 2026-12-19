@@ -2,7 +2,7 @@
 
 ## Accès au backoffice
 
-Configurez `BACKOFFICE_USERNAME` et `BACKOFFICE_PASSWORD` dans les variables d’environnement du service API Render. Ces identifiants ouvrent une session dédiée au backoffice, qui n’est pas conservée dans le navigateur après sa fermeture. L’API associe cette session au premier compte utilisateur actif ayant le rôle `admin` afin de conserver l’attribution des actions dans l’audit. Un administrateur doit donc déjà exister dans `user_roles`. Gardez le mot de passe long, unique et secret.
+Configurez `BACKOFFICE_USERNAME` et `BACKOFFICE_PASSWORD` dans les variables d’environnement du service API Render. Ces identifiants ouvrent une session dédiée au backoffice. Aucun rôle `admin` n’a besoin d’être ajouté à un compte : l’API associe les actions au premier compte utilisateur actif pour conserver l’attribution dans l’audit. Il faut donc au moins un compte actif et appliquer les migrations, dont `010_backoffice_sessions.sql`. Gardez le mot de passe long, unique et secret.
 
 ## Créer le premier compte interne
 

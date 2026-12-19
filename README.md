@@ -41,13 +41,7 @@ Interfaces partagées : **Site Web (Netlify)**, **Telegram Mini App (Vercel)** e
    ```bash
    npm run migrate
    ```
-5. Création du premier administrateur (voir `docs/OPERATIONS.md`) :
-   Inscrivez le compte via l’application, activez la 2FA (TOTP), puis attribuez le rôle en SQL :
-   ```sql
-   INSERT INTO user_roles(user_id, role)
-   SELECT id, 'admin' FROM users WHERE phone = '+228...'
-   ON CONFLICT (user_id, role) DO NOTHING;
-   ```
+5. Inscrivez au moins un compte utilisateur et activez-le. L’accès au back-office est contrôlé par `BACKOFFICE_USERNAME` et `BACKOFFICE_PASSWORD` dans Render ; aucun rôle `admin` n’est requis. Voir `docs/OPERATIONS.md`.
 
 ### B. Site Web sur Netlify (`netlify.toml`)
 - **Base directory** : `/` (racine du dépôt)
